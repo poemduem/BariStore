@@ -37,9 +37,13 @@ def clamp_delay(value, fallback):
     return max(0.0, float(value))
 
 
-def shortcut_url(name, fallback):
+def shortcut_url(name, fallback, caller="baristore"):
     sanitized = sanitize_shortcut_name(name, fallback)
-    return "shortcuts://run-shortcut?" + urllib.parse.urlencode({"name": sanitized})
+    params = {"name": sanitized}
+    if caller:
+        params["input"] = "text"
+        params["text"] = caller
+    return "shortcuts://run-shortcut?" + urllib.parse.urlencode(params)
 
 
 def config(settings=None):

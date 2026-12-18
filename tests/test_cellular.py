@@ -40,11 +40,11 @@ class CellularTests(unittest.TestCase):
     def test_shortcut_url_encoding(self):
         self.assertEqual(
             cellular.shortcut_url("Turn Off Data", "TurnOffData"),
-            "shortcuts://run-shortcut?name=Turn+Off+Data",
+            "shortcuts://run-shortcut?name=Turn+Off+Data&input=text&text=baristore",
         )
         self.assertEqual(
             cellular.shortcut_url("", "TurnOnData"),
-            "shortcuts://run-shortcut?name=TurnOnData",
+            "shortcuts://run-shortcut?name=TurnOnData&input=text&text=baristore",
         )
 
     def test_settings_persistence_and_int_delay(self):
