@@ -702,14 +702,15 @@ class App:
         waits for Airplane Mode (Wi-Fi joined meanwhile will do; the page's
         Check says it is on), waits for the loopback VPN, then reaches the
         device."""
-        if cellular.is_enabled() and netinfo.wifi_joined() is False and netinfo.cellular_up() is not False:
-            if self._turn_off_cellular():
+        if cellular.is_enabled():
+            if netinfo.wifi_joined() is False and netinfo.cellular_up() is not False:
+                if self._turn_off_cellular():
+                    self.vpn_back()
+                    if netinfo.cellular_up() is False or bool(netinfo.wifi_joined()):
+                        return self.device(airplane=True, force=False)
+            if not self.page_task(self.task_request):
                 self.vpn_back()
-                if netinfo.cellular_up() is False or bool(netinfo.wifi_joined()):
-                    return self.device(airplane=True, force=False)
-        if not self.page_task(self.task_request):
-            self.vpn_back()
-            return self.device(airplane=True, force=False)
+                return self.device(airplane=True, force=False)
         note = ""
         while True:
             forced = self.wait_for("airplane_on", WAIT_ON,
