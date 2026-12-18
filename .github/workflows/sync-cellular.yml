@@ -1,0 +1,193 @@
+name: Sync upstream with Cellular Refresh
+
+on:
+  schedule:
+    # Check daily at 06:00 UTC for new upstream barismd/BariStore updates
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream branch or tag to sync from"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-cellular-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Fetch upstream barismd/BariStore
+        id: fetch
+        run: |
+          UPSTREAM_REF="${{ github.event.inputs.upstream_ref || 'main' }}"
+          git remote add upstream https://github.com/barismd/BariStore.git || git remote set-url upstream https://github.com/barismd/BariStore.git
+          git fetch upstream "$UPSTREAM_REF" --tags
+
+          UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${UPSTREAM_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream ($UPSTREAM_SHA)."
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            echo "New upstream commits found: $UPSTREAM_SHA"
+          fi
+
+      - name: Merge upstream and preserve Cellular Refresh
+        if: steps.fetch.outputs.up_to_date == 'false'
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BEFORE_VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' baristore/__init__.py)"
+          UPSTREAM_VER="$(git show FETCH_HEAD:baristore/__init__.py | sed -n 's/^VERSION = "\(.*\)"/\1/p')"
+          echo "before_ver=$BEFORE_VER" >> "$GITHUB_OUTPUT"
+          echo "upstream_ver=$UPSTREAM_VER" >> "$GITHUB_OUTPUT"
+
+          set +e
+          git merge --no-commit --no-ff FETCH_HEAD
+          MERGE_EXIT=$?
+          set -e
+
+          # Auto-resolve trivial baristore/__init__.py conflict (take upstream VERSION, keep fork REPOSITORY)
+          if [ "$MERGE_EXIT" -ne 0 ]; then
+            CONFLICTS="$(git diff --name-only --diff-filter=U)"
+            if [ "$CONFLICTS" = "baristore/__init__.py" ]; then
+              git checkout --theirs baristore/__init__.py
+              git add baristore/__init__.py
+              MERGE_EXIT=0
+            fi
+          fi
+
+          if [ "$MERGE_EXIT" -ne 0 ]; then
+            CONFLICTS="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "conflict_files=$CONFLICTS" >> "$GITHUB_OUTPUT"
+            git merge --abort
+            exit 0
+          fi
+
+          # Point baristore update at this fork and ensure VERSION strictly advances
+          python3 - "$BEFORE_VER" "$UPSTREAM_VER" "${{ github.repository }}" <<'PY'
+          import re, sys
+
+          before, upstream, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+
+          def ver_key(v):
+              m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.?(\d+))?$", v.strip())
+              if not m:
+                  return (0, 0, 0, (0, 0))
+              a, b, c, pre = m.groups()
+              return (int(a), int(b), int(c), (0, int(pre)) if pre else (1, 0))
+
+          target = upstream or before
+          if ver_key(target) <= ver_key(before):
+              m = re.match(r"(\d+)\.(\d+)\.(\d+)", before)
+              if m:
+                  a, b, c = map(int, m.groups())
+                  target = f"{a}.{b}.{c + 1}"
+
+          path = "baristore/__init__.py"
+          with open(path, encoding="utf-8") as f:
+              src = f.read()
+          src = re.sub(r'^VERSION = "[^"]+"', f'VERSION = "{target}"', src, count=1, flags=re.M)
+          src = re.sub(r'^REPOSITORY = "[^"]+"', f'REPOSITORY = "{repo}"', src, count=1, flags=re.M)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(src)
+          print(f"Resolved VERSION={target}, REPOSITORY={repo}")
+          PY
+
+          git add baristore/__init__.py
+          FINAL_VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' baristore/__init__.py)"
+          echo "final_ver=$FINAL_VER" >> "$GITHUB_OUTPUT"
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+          git commit -m "Sync upstream BariStore ${UPSTREAM_VER} (${{ steps.fetch.outputs.upstream_short }}) with Cellular Refresh"
+
+      - name: Open issue on merge conflict
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "Manual merge needed: upstream BariStore ${{ steps.merge.outputs.upstream_ver }} (${{ steps.fetch.outputs.upstream_short }})" \
+            --body "Automatic sync with \`barismd/BariStore\` (${{ steps.fetch.outputs.upstream_short }}) hit merge conflicts in:
+
+          \`${{ steps.merge.outputs.conflict_files }}\`
+
+          Run \`./scripts/sync_cellular.sh\` locally to resolve conflicts, verify tests, and push."
+          exit 1
+
+      - name: Set up Python 3.13
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run full test suite (latest cryptography)
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        run: |
+          pip install -q cryptography pillow
+          for t in tests/test_*.py; do python3 -I "$t" || exit 1; done
+
+      - name: Run full test suite (a-Shell cryptography 3.4.8)
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ashell"
+          "$RUNNER_TEMP/ashell/bin/pip" install -q "cryptography==3.4.8" pillow
+          for t in tests/test_*.py; do "$RUNNER_TEMP/ashell/bin/python" -I "$t" || exit 1; done
+
+      - name: Push synced branch
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        run: git push origin HEAD
+
+      - name: Package baristore-cellular.tar.gz
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        run: |
+          tar --exclude='__pycache__' --exclude='*.pyc' -czf baristore-cellular.tar.gz baristore
+          ls -lh baristore-cellular.tar.gz
+
+      - name: Upload tarball artifact
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: baristore-cellular-${{ steps.merge.outputs.final_ver }}
+          path: baristore-cellular.tar.gz
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ steps.merge.outputs.final_ver }}"
+          REPO="${{ github.repository }}"
+          TAG="v${VER}-cellular"
+          NOTES="BariStore ${VER} with Cellular Refresh (synced from upstream ${{ steps.fetch.outputs.upstream_short }}).
+
+          Install in a-Shell:
+          \`\`\`sh
+          BARISTORE_TARBALL=https://codeload.github.com/${REPO}/tar.gz/refs/heads/main curl -fsSL https://barismd.github.io/BariStore/install.sh | sh
+          \`\`\`
+
+          Or update an existing fork install directly inside a-Shell with \`baristore update\`."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --cleanup-tag --yes
+          fi
+          gh release create "$TAG" baristore-cellular.tar.gz --title "BariStore ${VER} (Cellular Refresh)" --notes "$NOTES" --latest

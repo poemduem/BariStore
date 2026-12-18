@@ -121,13 +121,49 @@ async function exportPairing() {
 }
 VIEWS.install = () => {
   const set = S.settings;
+  const offName = set.cellular_off_shortcut || "TurnOffData";
+  const onName = set.cellular_on_shortcut || "TurnOnData";
+  const offDelay = typeof set.cellular_off_delay === "number" ? set.cellular_off_delay : 1;
+  const onDelay = typeof set.cellular_on_delay === "number" ? set.cellular_on_delay : 1;
   return pageHtml(t("Install options"), `<div class="card ics">
     ${toggleRow("remove_extensions", t("Remove extensions"), t("Default for new installs: fewer App IDs, no widgets."), set.remove_extensions, false, sq("puzzle", COLOURS.purple))}
     ${!S.setup.signed_in ? "" : toggleRow("install_main_profile", t("Use main profile"), t("Default for new installs: one App ID for an app and its extensions. At first on for a free Apple ID, off for a paid one."), mainProfileOn(), false, sq("idc", COLOURS.blue))}
     ${toggleRow("increased_memory", t("Increased Memory Limit"), t("Default for new installs."), set.increased_memory, false, sq("cpu", COLOURS.orange))}
     ${!S.setup.enterprise.length ? "" : toggleRow("keep_id", t("Keep the original identifier (for notifications)"),
-      t("Default for a certificate's new installs: notifications come, but not beside the App Store copy."), set.keep_id !== false, false, sq("bell", COLOURS.red))}</div>`);
+      t("Default for a certificate's new installs: notifications come, but not beside the App Store copy."), set.keep_id !== false, false, sq("bell", COLOURS.red))}</div>
+    ${lab(t("Cellular refresh"))}<div class="card ics">
+    ${toggleRow("cellular_refresh", t("Cellular refresh"), t("Automatically toggle mobile data via Shortcuts when off Wi-Fi."), !!set.cellular_refresh, false, sq("refresh", COLOURS.green))}
+    ${!set.cellular_refresh ? "" : `
+      ${navRow("editCellularShortcut('cellular_off_shortcut','TurnOffData')", "", t("Turn Off shortcut"), esc(offName))}
+      ${navRow("editCellularShortcut('cellular_on_shortcut','TurnOnData')", "", t("Turn On shortcut"), esc(onName))}
+      ${navRow("editCellularDelay('cellular_off_delay',1)", "", t("Turn Off delay"), esc(offDelay + " s"))}
+      ${navRow("editCellularDelay('cellular_on_delay',1)", "", t("Turn On delay"), esc(onDelay + " s"))}
+      <button class="li tap" onclick="resetCellularDefaults()"><span class="grow t center bad">${t("Reset defaults")}</span></button>`}</div>
+    ${!set.cellular_refresh ? "" : foot(t("Make two Shortcuts (TurnOffData and TurnOnData) that toggle Cellular Data and open {0}.", APP))}`);
 };
+function editCellularShortcut(key, fallback) {
+  const curVal = S.settings[key] || fallback;
+  const title = key === "cellular_off_shortcut" ? t("Turn Off shortcut") : t("Turn On shortcut");
+  let next = curVal;
+  ask({ title, ok: t("Save"),
+    html: `<p class="muted">${t("Name of the shortcut in the Shortcuts app.")}</p>
+      <input class="field" id="cellsc" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${esc(fallback)}" value="${esc(curVal)}">`,
+    check: () => { next = ($("#cellsc")?.value || "").replace(/[\x00-\x1f\x7f/:]/g, "").trim().slice(0, 100) || fallback; return true; },
+    run: () => saveSettings({ [key]: next }).then(render) });
+}
+function editCellularDelay(key, fallback) {
+  const curVal = typeof S.settings[key] === "number" ? S.settings[key] : fallback;
+  const title = key === "cellular_off_delay" ? t("Turn Off delay") : t("Turn On delay");
+  let next = curVal;
+  ask({ title, ok: t("Save"),
+    html: `<p class="muted">${t("Seconds to wait after running the shortcut.")}</p>
+      <input class="field" id="celldelay" type="number" inputmode="decimal" min="0" step="0.5" placeholder="${fallback}" value="${curVal}">`,
+    check: () => { const v = parseFloat($("#celldelay")?.value); next = Number.isFinite(v) && v >= 0 ? v : fallback; return true; },
+    run: () => saveSettings({ [key]: next }).then(render) });
+}
+function resetCellularDefaults() {
+  saveSettings({ cellular_off_shortcut: "TurnOffData", cellular_on_shortcut: "TurnOnData", cellular_off_delay: 1.0, cellular_on_delay: 1.0 }).then(render);
+}
 function setTheme(theme) {
   saveSettings({ theme });
   applyTheme(theme);

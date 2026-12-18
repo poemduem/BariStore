@@ -10,7 +10,7 @@ import traceback
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from . import VERSION, ashell, enterprise, held, http, install, lcapps, links, state, store, switch, texts
+from . import VERSION, ashell, cellular, enterprise, held, http, install, lcapps, links, state, store, switch, texts
 from .apple import anisette, gsa, portal as portal_mod
 from .device import jit, jsjit, services, session as session_mod
 from .install import Installed
@@ -256,6 +256,7 @@ class App:
         self.task_request = {}
         self.uncancellable = False      # iOS installs what it was sent: Cancel waits for it (check_cancel)
         self.on_mobile_data = None      # the task's answer to No Wi-Fi (mobile_data); None: not asked
+        self.did_turn_off_cellular = False
         self.mobile_until = 0.0         # until when (monotonic) a follow-up takes that answer as given
         self.checked = threading.Event()        # the page's Check: a wait the user acts on looks at once
         self.cert_kept = None           # (team id, certificate) Apple gave this run, which an install verified
@@ -410,6 +411,7 @@ class App:
                     asked = retry if isinstance(retry, dict) else {}
                     self.task_request = dict(asked)     # what a follow-up sends again (offer_beside); not shown
                     self.on_mobile_data = True if remembered else None
+                    self.did_turn_off_cellular = False
                     self.checked.clear()
                     self.i["task"] = {"title": title, "step": "", "progress": None, "error": "", "done": False,
                                       "retry": None, "next": None, "action": _text(asked.get("action")),
@@ -433,9 +435,12 @@ class App:
                 prune_files()
                 hold = held.last()
                 hold = hold if hold and hold.at > started else None
+                restored_cellular = False
+                if self.did_turn_off_cellular:
+                    restored_cellular = self._turn_on_cellular(interruptible=False)
                 if self.on_mobile_data:
                     self.mobile_until = time.monotonic() + MOBILE_KEPT
-                if self.on_mobile_data and netinfo.wifi_joined() is False and netinfo.cellular_up() is False:
+                if self.on_mobile_data and not restored_cellular and netinfo.wifi_joined() is False and netinfo.cellular_up() is False:
                     if error is None:
                         result = ("%s %s" % (result or "", AIRPLANE_OFF)).strip()
                     else:
@@ -555,17 +560,64 @@ class App:
         return bool(isinstance(asked, dict) and asked.get("action") and not asked.get("command")
                     and not session_mod.override_endpoint())
 
+    def _turn_off_cellular(self):
+        """Runs the user's TurnOffData shortcut when Cellular Refresh is enabled
+        and mobile data is active without Wi-Fi. Returns True if triggered."""
+        enabled, off_name, _, off_delay, _ = cellular.config()
+        if not enabled or self.did_turn_off_cellular:
+            return False
+        if netinfo.wifi_joined() is not False or netinfo.cellular_up() is False:
+            return False
+        url = cellular.shortcut_url(off_name, cellular.DEFAULT_OFF_SHORTCUT)
+        log("network: running '%s' shortcut to disable mobile data" % off_name)
+        if not self.open_app(url):
+            log("network: '%s' shortcut did not open" % off_name)
+            return False
+        self.did_turn_off_cellular = True
+        if off_delay > 0:
+            self.interruptible_sleep(off_delay)
+        cellular.wait_cellular_off(self.interruptible_sleep)
+        return True
+
+    def _turn_on_cellular(self, interruptible=True):
+        """Runs the user's TurnOnData shortcut to restore mobile data if this
+        task previously disabled it."""
+        if not self.did_turn_off_cellular:
+            return False
+        _, _, on_name, _, on_delay = cellular.config()
+        url = cellular.shortcut_url(on_name, cellular.DEFAULT_ON_SHORTCUT)
+        log("network: running '%s' shortcut to restore mobile data" % on_name)
+        opened = self.open_app(url)
+        self.did_turn_off_cellular = False
+        if not opened:
+            log("network: '%s' shortcut did not open" % on_name)
+        sleep_fn = self.interruptible_sleep if interruptible else time.sleep
+        if on_delay > 0:
+            sleep_fn(on_delay)
+        if interruptible:
+            cellular.wait_cellular_on(sleep_fn)
+        return opened
+
     def mobile_data(self, jit=False):
         """Off Wi-Fi a task the page started asks once whether to go on on
         mobile data (S27): Apple and downloads there, the device (which takes
         no new connection there) in Airplane Mode, where the loopback VPN
-        still carries it (the owner saw it work). Try again looks for Wi-Fi
-        again, Cancel ends the task. JIT in Airplane Mode asks nothing: the
-        device is reached as it is. Shortcuts, commands and the page's own
-        checks ask for Wi-Fi; pairing too (it does not come here)."""
+        still carries it (the owner saw it work). When Cellular Refresh is
+        enabled, both page tasks and CLI/Shortcut commands continue on mobile
+        data automatically and toggle it via Apple Shortcuts around the device
+        step."""
         if self.on_mobile_data is not None:
             return self.on_mobile_data
-        if not self.page_task(self.task_request):
+        auto = cellular.is_enabled() and not session_mod.override_endpoint()
+        if not auto and not self.page_task(self.task_request):
+            return False
+        if auto:
+            if netinfo.wifi_joined() is False:
+                if jit and netinfo.cellular_up() is False:
+                    return False
+                log("network: off Wi-Fi: cellular refresh enabled, continuing on mobile data")
+                self.on_mobile_data = True
+                return True
             return False
         options = ["Continue on mobile data", "Try again", "Cancel"]
         while netinfo.wifi_joined() is False:
@@ -614,15 +666,23 @@ class App:
     def online(self, need=False):
         """Before a step that needs the internet, on a task that went on off
         Wi-Fi (`need`: a JIT task off Wi-Fi that needs Apple): Airplane Mode
-        off, asked for and waited for, the device's session dropped (it does
-        not last it). Whether it was."""
+        off, asked for and waited for (or mobile data restored via Shortcut
+        when Cellular Refresh is enabled), the device's session dropped (it
+        does not last it). Whether it was."""
+        auto = cellular.is_enabled() and not session_mod.override_endpoint()
         if not (self.on_mobile_data or need) or threading.current_thread().name != "task" or \
-                not self.page_task(self.task_request):
+                not (auto or self.page_task(self.task_request)):
             return False
         if netinfo.wifi_joined() is not False or netinfo.cellular_up() is not False:
             return False
         self.on_mobile_data = True
         self._drop_session()
+        if self.did_turn_off_cellular and self._turn_on_cellular(interruptible=True):
+            if netinfo.cellular_up() is True or bool(netinfo.wifi_joined()):
+                log("network: mobile data restored via Shortcut: the internet")
+                return True
+        if not self.page_task(self.task_request):
+            raise TaskError(session_mod.NO_WIFI)
         forced = self.wait_for("airplane_off", WAIT_OFF,
                                lambda: netinfo.cellular_up() is True or bool(netinfo.wifi_joined()))
         log("network: Airplane Mode is off: the internet")
@@ -637,11 +697,19 @@ class App:
             time.sleep(min(0.25, max(end - time.monotonic(), 0)))
 
     def airplane(self):
-        """The device on mobile data (S27): Airplane Mode asked for and
-        waited for (Wi-Fi joined meanwhile will do; the page's Check says it
-        is on), the loopback VPN waited for (it reconnects), then reached. A
-        Check whose device cannot be reached stays in the wait with a
-        line saying so."""
+        """The device on mobile data (S27): when Cellular Refresh is enabled,
+        runs the user's TurnOffData shortcut automatically; otherwise asks and
+        waits for Airplane Mode (Wi-Fi joined meanwhile will do; the page's
+        Check says it is on), waits for the loopback VPN, then reaches the
+        device."""
+        if cellular.is_enabled() and netinfo.wifi_joined() is False and netinfo.cellular_up() is not False:
+            if self._turn_off_cellular():
+                self.vpn_back()
+                if netinfo.cellular_up() is False or bool(netinfo.wifi_joined()):
+                    return self.device(airplane=True, force=False)
+        if not self.page_task(self.task_request):
+            self.vpn_back()
+            return self.device(airplane=True, force=False)
         note = ""
         while True:
             forced = self.wait_for("airplane_on", WAIT_ON,

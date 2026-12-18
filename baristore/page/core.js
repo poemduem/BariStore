@@ -472,6 +472,7 @@ function toggled(id, value) {
   if (id === "install_main_profile") value = value ? "on" : "off";
   saveSettings({ [id]: value });
   applyTheme();
+  if (id === "cellular_refresh") render();
 }
 /** Settings changed on the page at once, kept over the polls until BariStore has them; put back if it refused. */
 function saveSettings(patch) {

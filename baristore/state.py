@@ -120,7 +120,9 @@ def read_text(name, default=""):
 # news is off.
 DEFAULTS = {"theme": "system", "language": "", "oled": False, "increased_memory": False, "remove_extensions": False,
             "install_main_profile": "", "keep_id": True, "setup_done": False, "anisette": "", "anisette_servers": [],
-            "jit_scripts": {}, "news_off": []}
+            "jit_scripts": {}, "news_off": [], "cellular_refresh": False,
+            "cellular_off_shortcut": "TurnOffData", "cellular_on_shortcut": "TurnOnData",
+            "cellular_off_delay": 1.0, "cellular_on_delay": 1.0}
 
 _settings_lock = threading.Lock()
 
@@ -129,7 +131,11 @@ def _merge(into, patch):
     """Known keys of `patch` with the same type replace the saved ones."""
     if isinstance(patch, dict):
         for k, v in patch.items():
-            if k in into and type(into[k]) is type(v):
+            if k not in into:
+                continue
+            if type(into[k]) is float and type(v) in (int, float):
+                into[k] = float(v)
+            elif type(into[k]) is type(v):
                 into[k] = v
 
 
