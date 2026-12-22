@@ -23,7 +23,7 @@ git remote add upstream https://github.com/barismd/BariStore.git 2>/dev/null || 
   git remote set-url upstream https://github.com/barismd/BariStore.git
 
 echo "Fetching upstream ($UPSTREAM_REF)..."
-git fetch upstream "$UPSTREAM_REF" --tags
+git fetch --no-tags upstream "$UPSTREAM_REF"
 
 BEFORE_VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' baristore/__init__.py)"
 UPSTREAM_VER="$(git show FETCH_HEAD:baristore/__init__.py | sed -n 's/^VERSION = "\(.*\)"/\1/p')"

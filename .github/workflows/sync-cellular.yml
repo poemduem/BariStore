@@ -35,7 +35,7 @@ jobs:
         run: |
           UPSTREAM_REF="${{ github.event.inputs.upstream_ref || 'main' }}"
           git remote add upstream https://github.com/barismd/BariStore.git || git remote set-url upstream https://github.com/barismd/BariStore.git
-          git fetch upstream "$UPSTREAM_REF" --tags
+          git fetch --no-tags upstream "$UPSTREAM_REF"
 
           UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
@@ -131,7 +131,8 @@ jobs:
 
           \`${{ steps.merge.outputs.conflict_files }}\`
 
-          Run \`./scripts/sync_cellular.sh\` locally to resolve conflicts, verify tests, and push."
+          Run \`./scripts/sync_cellular.sh\` locally to resolve conflicts, verify tests, and push." || \
+            echo "Could not open issue (issues may be disabled on this fork). Conflicting files: ${{ steps.merge.outputs.conflict_files }}"
           exit 1
 
       - name: Set up Python 3.13
