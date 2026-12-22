@@ -333,21 +333,21 @@ class Sources(unittest.TestCase):
         self.assertEqual(store.suggested(listed), [])
         self.assertEqual(store.default_name("https://ios.armsx2.net/apps.json/"), "ARMSX2")
         # BariStore's own is listed first.
-        self.assertEqual([(s["url"], s.get("own")) for s in store.listed()][:2],
+        self.assertEqual([(s["url"], s.get("own")) for s in store.sources()][:2],
                          [(store.OWN, True), (mine[0]["url"], None)])
         # Removed, it stays removed, and is suggested; BariStore's too (owner, 1.4.3).
         store.save_sources([s for s in listed if "LinPad" not in s["url"] and not s.get("own")])
         listed = store.sources()
         self.assertFalse(any("LinPad" in s["url"] or s.get("own") for s in listed))
         self.assertEqual([s["name"] for s in store.suggested(listed)], ["BariStore", "LinPad"])
-        self.assertEqual([s["url"] for s in store.listed()], [s["url"] for s in listed])
+        self.assertEqual([s["url"] for s in store.sources()], [s["url"] for s in listed])
         # Added again by the user, a retired one stays; BariStore's is its own again, first.
         with Fetches(lambda url: doc("Again")):
             store.add(store.RETIRED[0])
             store.add(store.OWN + "/")
         self.assertIn(store.RETIRED[0], [s["url"] for s in store.sources()])
-        self.assertTrue(store.listed()[0]["own"])
-        self.assertEqual(store.listed()[-1]["url"], store.RETIRED[0])
+        self.assertTrue(store.sources()[0]["own"])
+        self.assertEqual(store.sources()[-1]["url"], store.RETIRED[0])
 
     def test_one_identifier_is_one_source(self):
         docs = {
@@ -761,12 +761,56 @@ class MainProfile(unittest.TestCase):
         services.install_profile = lambda session, profile: sent.append(profile)
         self.addCleanup(setattr, services, "install_profile", saved)
         sh = install.Shared(self.cert, [portal.AppId("id", main, "A", {}, 1)], [main])
-        out = install.refresh_profiles(self.portal, self.TEAM, lambda: None, [e], sh, lambda s: None)
+        out = install.install_profiles(lambda: None, install.fetch_profiles(self.portal, self.TEAM, [e], sh, lambda s: None), lambda s: None)
         self.assertEqual(out[0][0], "ok")
         self.assertEqual((self.portal.profiles, len(sent)), ([main], 1))
         # Without it each extension's App ID is wanted: one gone needs the full refresh.
         e.options = install.Options()
-        self.assertEqual(install.refresh_profiles(self.portal, self.TEAM, lambda: None, [e], sh, lambda s: None)[0][0], "full")
+        self.assertEqual(install.install_profiles(lambda: None, install.fetch_profiles(self.portal, self.TEAM, [e], sh, lambda s: None), lambda s: None)[0][0], "full")
+
+    def test_expired_local_app_without_ipa(self):
+        from unittest.mock import patch
+        main = "com.a." + self.TEAM
+        entry = install.Installed(bundle_id=main, team=self.TEAM, cert_serial=self.cert.serial,
+                                  expires=1, ipa_path="", source_url="")
+        sh = install.Shared(self.cert, [portal.AppId("id", main, "A", {}, 1)], [main])
+        def refresh():
+            fetched = install.fetch_profiles(self.portal, self.TEAM, [entry], sh, lambda s: None)
+            return install.install_profiles(lambda: None, fetched, lambda s: None)[0]
+        with patch.object(services, "install_profile") as send:
+            self.assertEqual(refresh()[0], "ok")
+            send.assert_called_once()
+            sh.app_ids.clear()
+            self.assertEqual(refresh()[2], install.APP_ID_EXPIRED)
+            with self.assertRaisesRegex(app_mod.TaskError, "Add IPA"):
+                app_mod.App().resign(None, entry)
+
+    def test_restore_local_id_without_ipa(self):
+        from unittest.mock import patch
+        main = "com.local." + self.TEAM
+        group = "group." + main
+        entry = install.Installed(bundle_id=main, original_id="com.local", team=self.TEAM, name="A",
+                                  expires=1, cert_serial=self.cert.serial, increased_memory=True,
+                                  profile_groups={main: [group]})
+        sh = install.Shared(self.cert, [], [main])
+        def refresh():
+            fetched = install.fetch_profiles(self.portal, self.TEAM, [entry], sh, lambda s: None)
+            return install.install_profiles(lambda: None, fetched, lambda s: None)[0]
+        with patch.object(services, "install_profile") as send:
+            self.assertEqual(refresh()[0], "ok")
+            self.assertEqual(self.portal.added, [main])
+            self.assertEqual(self.portal.groups, {main: group})
+            self.assertIn(main, self.portal.memory)
+            self.assertEqual(refresh()[0], "ok")
+            self.assertEqual(self.portal.added, [main])
+            sh.app_ids.clear()
+            entry.cert_serial = "revoked"
+            self.assertEqual(refresh()[2], install.ANOTHER_CERTIFICATE)
+            self.assertEqual(send.call_count, 2)
+            entry.cert_serial = self.cert.serial
+            with patch.object(self.portal, "add_app_id", side_effect=portal.PortalError("limit")):
+                self.assertEqual(refresh()[2], install.APP_ID_EXPIRED)
+            self.assertEqual(send.call_count, 2)
 
     def test_asked_when_ios_refuses_it(self):
         main = "com.a." + self.TEAM
@@ -1301,6 +1345,17 @@ class Refreshes(unittest.TestCase):
         install.save_installed([])
         self.assertEqual(self.run_task(lambda a: a.refresh_all())["step"], "No apps to refresh.")
 
+    def test_missing_local_ipa_explains_why_it_was_needed(self):
+        from unittest.mock import patch
+        from baristore import texts
+        with patch.object(texts, "language", return_value="en"), self.assertRaises(app_mod.Summary) as error:
+            self.app.refresh_all()
+        line = str(error.exception)
+        self.assertIn("1 app refreshed", line)
+        self.assertIn("B (its App ID had expired", line)
+        self.assertIn("C (it was signed with another certificate", line)
+        self.assertEqual(line.count("Add IPA"), 2)
+
     def test_certificate_apps_apart(self):
         """A certificate's apps need no refresh: counted apart (owner), the
         Apple ID's as before; in Arabic and Japanese with their own commas."""
@@ -1481,6 +1536,40 @@ class MobileData(NetCase):
     """S27: off Wi-Fi on mobile data a task the page started asks; Apple
     and downloads first, then the device's part in Airplane Mode, each wait
     one the user acts on (Check)."""
+
+    def test_shortcut_wait_and_recovery(self):
+        from unittest.mock import patch
+        from baristore import main
+        from baristore.pairing import netinfo
+        out = []
+        with patch.object(main, "say", side_effect=out.append), patch.object(main, "refresh", return_value=0) as run, \
+                patch.object(main, "task_store", return_value=(None, False)), patch.object(main.Running, "load"), \
+                patch.object(netinfo, "wifi_joined", side_effect=[False, False, True]), patch.object(main.time, "sleep"):
+            self.assertEqual(main.refresh_command(["--progress", "--wait-wifi=5"], None, False), 0)
+            run.assert_called_once()
+            self.assertEqual(out, ["STATUS: " + x for x in
+                                   ("STARTED", "NO_WIFI", "WAITING_FOR_NETWORK", "RETRYING", "COMPLETED")])
+            self.assertEqual(main.refresh_command(["--wait-wifi=301"], None, False), 2)
+
+    def test_shortcut_timeout_never_starts_a_refresh(self):
+        from unittest.mock import patch
+        from baristore import main
+        from baristore.pairing import netinfo
+        with patch.object(main, "say") as say, patch.object(main, "refresh") as run, \
+                patch.object(netinfo, "wifi_joined", return_value=False), \
+                patch.object(main.time, "monotonic", side_effect=[0, 6]):
+            self.assertEqual(main.refresh_command(["--progress", "--wait-wifi=5"], None, False), 1)
+            run.assert_not_called()
+            say.assert_called_with("STATUS: FAILED")
+
+    def test_unknown_download_size_and_small_files(self):
+        show = self.app.downloading()
+        show(130000, 0)
+        task = self.app.snapshot()["task"]
+        self.assertEqual((task["step"], task["progress"]), ("Downloaded 0.13 MB", None))
+        show(250000, 500000)
+        task = self.app.snapshot()["task"]
+        self.assertEqual((task["step"], task["progress"]), ("Downloading 0.25 of 0.5 MB", 50))
 
     def test_the_question_and_its_answers(self):
         a = self.app
@@ -1668,9 +1757,9 @@ class MobileData(NetCase):
         a, calls = self.app, []
         a.device = lambda wait=True, airplane=False, force=False: calls.append(force) or "session"
         self.net["cellular"] = False
-        # Back within the silent wait: nothing is shown.
+        # Connected: nothing is asked of it before Airplane Mode. Back within the silent wait: nothing is shown.
         app_mod.VPN_BACK = 5
-        replies = iter([False, True])
+        replies = iter([True, False, True])
         self.session.looped = lambda wait: next(replies)
         self.assertEqual(self.in_task(a.airplane), "session")
         self.assertEqual(a.i["task"]["wait"], "")
@@ -1690,6 +1779,63 @@ class MobileData(NetCase):
         self.net["vpn"] = True
         t.join(10)
         self.assertEqual(out, ["session"])
+
+    def test_the_loopback_vpn_is_asked_for_before_airplane_mode(self):
+        a, calls = self.app, []
+        a.device = lambda wait=True, airplane=False, force=False: calls.append(force) or "session"
+        self.session.looped = lambda wait: self.net["vpn"]
+        self.net["vpn"] = False
+        out = []
+        t = threading.Thread(target=lambda: out.append(a.airplane()), name="task")
+        t.start()
+        while (a.i["task"] or {}).get("wait") != "vpn":
+            time.sleep(0.005)
+        self.assertEqual(calls, [])
+        self.net.update(vpn=True, cellular=False)
+        t.join(10)
+        self.assertEqual((out, calls), (["session"], [False]))
+
+    def test_a_jit_the_page_started_waits_for_the_loopback_vpn(self):
+        # The page's button or a Home Screen icon: connect it (Clash Mi), come back, and it goes on. Cancel ends the wait.
+        a, calls = self.app, []
+        self.net.update(wifi=True, vpn=False)
+        a.device = lambda wait=True, airplane=False, force=False: calls.append(airplane) or "session"
+        a.task_request = {"action": "jit"}
+        out = []
+        t = threading.Thread(target=lambda: out.append(a.jit_session()), name="task")
+        t.start()
+        while (a.i["task"] or {}).get("wait") != "vpn":
+            time.sleep(0.005)
+        self.assertEqual((a.i["task"]["step"], calls), ("Connect the loopback VPN.", []))
+        self.net["vpn"] = True
+        t.join(10)
+        self.assertEqual((out, calls), (["session"], [True]))
+        self.net["vpn"] = False
+        raised = []
+
+        def waits():
+            try:
+                a.jit_session()
+            except app_mod.Cancelled as e:
+                raised.append(e)
+        t = threading.Thread(target=waits, name="task")
+        t.start()
+        while (a.i["task"] or {}).get("wait") != "vpn":
+            time.sleep(0.005)
+        a.cancelled.set()
+        t.join(10)
+        a.cancelled.clear()
+        self.assertEqual((len(raised), calls), (1, [True]))
+
+    def test_a_shortcuts_jit_fails_at_once_without_the_loopback_vpn(self):
+        self.net.update(wifi=True, vpn=False)
+        self.session.VPN_WAIT = 0.01
+        self.addCleanup(setattr, self.session, "VPN_WAIT", 5)
+        self.app.task_request = {"action": "jit", "command": True}
+        self.app.wait_for = lambda *args: self.fail("a Shortcut's command does not wait")
+        with self.assertRaises(app_mod.TaskError) as e:
+            self.in_task(self.app.jit_session)
+        self.assertEqual(str(e.exception), self.session.NO_VPN)
 
     def test_a_check_that_fails_stays_waiting(self):
         a, calls = self.app, []

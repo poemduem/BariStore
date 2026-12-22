@@ -3,9 +3,8 @@
 function confirmEnterpriseStop(serial) {
   ask({ title: "Remove the certificate?", message: "BariStore forgets it. Apps it signed stay until its profile expires.",
     ok: "Remove", danger: true, run: async () => {
-      await act("enterprise_stop", { serial });
+      await actShown("enterprise_stop", { serial });
       if (cur().kind === "certificate") goBack();
-      poll();
     } });
 }
 function confirmSignOut() {
@@ -35,8 +34,9 @@ VIEWS.home_options = () => {
     <div class="card ics" style="margin-top:14px">${navRow("push({kind:'donate'})", sq("heart", COLOURS.pink), t("Support BariStore"))}</div>
     <div class="card ics" style="margin-top:22px">
       ${navRow("push({kind:'sources'})", sq("layers", COLOURS.yellow), t("Sources"), C.sources.filter((s) => !s.off).length)}
+      ${navRow("push({kind:'modules'})", sq("puzzle", COLOURS.indigo), t("Modules"), activeModules().length || "")}
       ${navRow("push({kind:'pairing'})", sq("link", COLOURS.green), t("Pairing"), st.paired ? esc(st.device_name || t("Paired")) : t("Not paired"))}
-      ${navRow("push({kind:'enterprises'})", sq("cert", COLOURS.purple), t("Certificates"), st.enterprise.length || t("None"))}
+      ${navRow("push({kind:'enterprises'})", sq("cert", COLOURS.purple), t("Added certificates"), st.enterprise.length || "")}
       ${navRow("push({kind:'install'})", sq("sliders", COLOURS.orange), t("Install options"))}
       ${navRow("push({kind:'loopback'})", sq("shield", COLOURS.blue), t("Loopback VPN"))}
       ${navRow("push({kind:'scripts'})", sq("code", COLOURS.red), t("JIT scripts"), (S.scripts || []).length || "")}</div>
@@ -46,16 +46,16 @@ VIEWS.home_options = () => {
       ${navRow("push({kind:'shortcuts'})", sq("cmd", COLOURS.brown), t("Shortcuts"))}</div>
     <div class="card ics">
       ${navRow("push({kind:'help'})", sq("help", COLOURS.teal), t("Help"))}
-      ${navRow("push({kind:'storage'})", sq("box", COLOURS.grey), t("Storage"), cacheBytes != null ? mb(cacheBytes + ipaBytes) : "")}
+      ${navRow("push({kind:'storage'})", sq("box", COLOURS.grey), t("Storage"), cacheBytes != null ? mb(cacheBytes + ipaBytes + offlineBytes) : "")}
       ${navRow("push({kind:'about'})", sq("info", COLOURS.brand), t("About"), ver(S.version))}</div>
-    ${foot(t("MIT licence. No accounts, no analytics: BariStore talks only to Apple, the anisette server and the sources you add."))}`;
+    ${foot(t("MIT licence. No tracking. Optional features contact their configured services."))}`;
 };
 VIEWS.account = () => {
   const st = S.setup, set = S.settings;
   const anisette = navRow("push({kind:'anisette'})", sq("server", COLOURS.grey), t("Anisette server"),
     esc(set.anisette ? set.anisette.replace(/^https?:\/\//, "") : t("Automatic")));
   const body = st.signed_in ? `<div class="card"><div class="li"><div class="grow"><div class="ell b" dir="auto">${esc(st.name || st.email)}</div><div class="muted small ell" dir="auto">${esc(st.name ? st.email : st.team_name || st.team)}</div></div></div></div>
-    <div class="card ics" style="margin-top:22px">${navRow("push({kind:'certs'})", sq("cert", COLOURS.purple), t("Certificates"))}${anisette}</div>
+    <div class="card ics" style="margin-top:22px">${navRow("push({kind:'certs'})", sq("cert", COLOURS.purple), t("Apple certificates"))}${anisette}</div>
     <div class="card" style="margin-top:22px"><button class="li tap danger" onclick="confirmSignOut()"><span class="grow t center">${t("Sign out")}</span></button></div>`
     : `<div class="card"><div class="li"><div class="grow muted">${t("Not signed in.")}</div>
       <button class="get fill" onclick="signIn()">${t("Sign in")}</button></div></div>
@@ -71,7 +71,7 @@ VIEWS.enterprises = () => {
       <div class="grow"><div class="ell" dir="auto">${esc(c.team_name)}</div>
       <div class="muted small ell" dir="auto">${esc(c.name)} · ${esc(t("until {0}", dateText(c.expires, true)))} · ${plural(apps, "app")}</div></div>${chev()}</button>`;
   }).join("");
-  return pageHtml(t("Certificates"), `${rows ? `<div class="card ics">${rows}</div>` : ""}
+  return pageHtml(t("Added certificates"), `${rows ? `<div class="card ics">${rows}</div>` : ""}
     <div class="card ics">${navRow("push({kind:'enterprise'})", sq("plus", COLOURS.green), t("Add a certificate"))}</div>
     ${foot(t("Sign apps with a certificate you have, beside or instead of an Apple ID. Install asks which signs."))}`);
 };
@@ -80,7 +80,7 @@ VIEWS.enterprises = () => {
  *  own profile. */
 VIEWS.certificate = (p) => {
   const c = S.setup.enterprise.find((x) => x.serial === p.serial);
-  if (!c) return pageHtml(t("Certificates"), `<div class="empty">${t("That certificate is no longer in BariStore.")}</div>`);
+  if (!c) return pageHtml(t("Added certificates"), `<div class="empty">${t("That certificate is no longer in BariStore.")}</div>`);
   const line = (k, v) => `<div class="li"><span class="grow t">${k}</span><span class="val ell" dir="auto">${esc(v)}</span></div>`;
   const ext = (c.extensions || []).map((x) => `<div class="li">${sq("puzzle", COLOURS.teal)}<div class="grow">
       <div class="ell" dir="ltr">${esc(x.app_id)}</div><div class="muted small ell" dir="auto">${esc(x.name)} · ${esc(t("until {0}", dateText(x.expires, true)))}</div></div>
@@ -96,14 +96,13 @@ function addExtensionProfile() {
   pickFile(".mobileprovision", async (name, data) => {
     const r = await act("extension_profile", { serial, profile: data });
     if (!r.ok) { toast(r.message, true); return; }
-    poll();
     toast(t("Profile for {0} added.", r.message));
   });
 }
 function removeExtensionProfile(appId) {
   const serial = cur().serial;
   ask({ title: t("Remove the profile for {0}?", appId), message: "Its extension is signed with the certificate's own profile from the next install.",
-    ok: "Remove", danger: true, run: () => act("extension_profile", { serial, remove: appId }).then(poll) });
+    ok: "Remove", danger: true, run: () => actShown("extension_profile", { serial, remove: appId }) });
 }
 VIEWS.pairing = () => {
   const st = S.setup;
@@ -125,12 +124,12 @@ VIEWS.install = () => {
   const onName = set.cellular_on_shortcut || "TurnOnData";
   const offDelay = typeof set.cellular_off_delay === "number" ? set.cellular_off_delay : 1;
   const onDelay = typeof set.cellular_on_delay === "number" ? set.cellular_on_delay : 1;
-  return pageHtml(t("Install options"), `<div class="card ics">
-    ${toggleRow("remove_extensions", t("Remove extensions"), t("Default for new installs: fewer App IDs, no widgets."), set.remove_extensions, false, sq("puzzle", COLOURS.purple))}
-    ${!S.setup.signed_in ? "" : toggleRow("install_main_profile", t("Use main profile"), t("Default for new installs: one App ID for an app and its extensions. At first on for a free Apple ID, off for a paid one."), mainProfileOn(), false, sq("idc", COLOURS.blue))}
-    ${toggleRow("increased_memory", t("Increased Memory Limit"), t("Default for new installs."), set.increased_memory, false, sq("cpu", COLOURS.orange))}
-    ${!S.setup.enterprise.length ? "" : toggleRow("keep_id", t("Keep the original identifier (for notifications)"),
-      t("Default for a certificate's new installs: notifications come, but not beside the App Store copy."), set.keep_id !== false, false, sq("bell", COLOURS.red))}</div>
+  return pageHtml(t("Install options"), `<div class="card ics install-options">
+    ${toggleRow("remove_extensions", t("Remove extensions"), t("Removing extensions saves App IDs but disables widgets and sharing extensions."), set.remove_extensions, false, sq("puzzle", COLOURS.purple))}
+    ${!S.setup.signed_in ? "" : toggleRow("install_main_profile", t("Use main profile"), t("The app and its extensions share one App ID. On by default for free accounts."), mainProfileOn(), false, sq("idc", COLOURS.blue))}
+    ${toggleRow("increased_memory", t("Raise memory limit"), t("More memory for emulators and LiveContainer, where the device supports it."), set.increased_memory, false, sq("cpu", COLOURS.orange))}
+    ${!S.setup.enterprise.length ? "" : toggleRow("keep_id", t("Keep original ID"), t("The original ID may be needed for notifications. The App Store copy cannot coexist."), set.keep_id !== false, false, sq("bell", COLOURS.red))}</div>
+    <div class="install-info muted small">${t("Default for new installs.")}</div>
     ${lab(t("Cellular refresh"))}<div class="card ics">
     ${toggleRow("cellular_refresh", t("Cellular refresh"), t("Automatically toggle mobile data via Shortcuts when off Wi-Fi."), !!set.cellular_refresh, false, sq("refresh", COLOURS.green))}
     ${!set.cellular_refresh ? "" : `
@@ -166,7 +165,6 @@ function resetCellularDefaults() {
 }
 function setTheme(theme) {
   saveSettings({ theme });
-  applyTheme(theme);
   render();
 }
 VIEWS.appearance = () => {
@@ -180,7 +178,7 @@ VIEWS.language = () => {
   const row = (code, name) => `<button class="li tap" data-c="${code}" onclick="setLanguage(this.dataset.c)" ${code ? `lang="${code}"` : ""}>
     <span class="grow t">${name}</span>${set === code ? ic("check", "check") : ""}</button>`;
   return pageHtml(t("Language"), `<div class="card">${row("", t("Device language"))}</div>
-    <div class="card" style="margin-top:22px">${LANGUAGES.map(([c, n]) => row(c, n)).join("")}</div>`);
+    <div class="card" style="margin-top:22px">${LANGUAGES.map(([c, n]) => row(c, n)).join("")}</div>${moduleLanguages()}`);
 };
 
 // ---------------------------------------------------------------- JIT scripts
@@ -204,19 +202,15 @@ VIEWS.scripts = () => {
 function importScript() {
   pickFile(".js,text/javascript,application/javascript", (name, text) => {
     try { new Function(text); } catch (e) { toast(t("That is not a script: {0}", e.message), true); return; }
-    act("script_add", { name, text }).then((r) => { if (r.ok) { toast(t("Script added")); poll(); } else toast(r.message, true); });
+    act("script_add", { name, text }).then((r) => { if (r.ok) toast(t("Script added")); else toast(r.message, true); });
   }, true);
 }
 function removeScript(id, name) {
   ask({ title: t("Delete {0}?", name), message: "Apps that use it go back to Automatic.", ok: "Delete", danger: true,
-    run: () => act("script_remove", { id }).then(() => poll()) });
+    run: () => actShown("script_remove", { id }) });
 }
 
 // ---------------------------------------------------------------- shortcuts
-/** Options › Shortcuts (docs/shortcut.md), as on the website: buttons side by side pick a card, the cards scroll
- *  sideways (swipe, snapping) and the button follows. Commands are copied with a tap (a-Shell's pbcopy: its
- *  browser's clipboard API does not work). */
-const SHORTCUTS = [["home", "Home Screen"], ["refresh", "Refresh all"], ["auto", "Refresh by itself"], ["jit", "Open with JIT"]];
 VIEWS.shortcuts = (p) => {
   const step = (what, more) => `<li><div>${what}</div>${more ? `<div class="muted small">${more}</div>` : ""}</li>`;
   // iOS's own Set VPN (owner, 1.4.2: Clash Mi's ON/OFF did not work). It asks for the connection and goes on; no
@@ -228,65 +222,63 @@ VIEWS.shortcuts = (p) => {
   // In the background as long as it takes (iOS 27; BariStore reports its progress): Execute Command there gives up
   // after 10 s (owner, 1.4.1: "The operation took too long").
   const runLong = (command) => step(`<b>Execute Long Command</b> <span style="white-space:nowrap">(${APP})</span>`, cmd(command));
-  const card = (k, title, about, steps, after = "", more = "") => `<div class="shortcut" data-sc="${k}"><h3>${title}</h3>
-    <p class="muted small">${about}</p><ol class="actions">${steps}</ol>${after ? `<p class="muted small">${after}</p>` : ""}${more}</div>`;
+  // A profile adds the icon with no Shortcut (home.py): its button and note are the card; the Shortcut's steps wait
+  // under a disclosure (closed at first, kept in the page's state).
+  const profile = (app) => `<button class="btn addhome" data-app="${esc(app)}" onclick="addHome(this.dataset.app)">${ic("plus")}<span>${t("Add to Home Screen")}</span></button>
+    <p class="muted small">${t("Then Settings › Profile Downloaded › Install.")}</p>`;
+  const card = (k, title, about, steps, after = "", more = "", lead = "") => {
+    const open = !lead || !!p.shown?.[k];
+    const expanded = (p.card ?? "home") === k;
+    const head = `<button class="rowopen" aria-expanded="${expanded}" onclick="toggleShortcut(this)">
+      <span class="grow b">${title}</span>${ic("down", "chev flip" + (expanded ? " up" : ""))}</button>`;
+    if (!expanded) return `<div class="shortcut" data-sc="${k}">${head}</div>`;
+    return `<div class="shortcut" data-sc="${k}">${head}<p class="muted small">${about}</p>${lead}${!lead ? "" :
+      `<button class="disc" aria-expanded="${open}" data-sc="${k}" onclick="scDisclose(this)"><span class="grow">${open ? t("Hide the Shortcut") : t("Show the Shortcut")}</span>${ic("right", "chev turn" + (open ? " on" : ""))}</button>`}
+      ${!open ? "" : `<ol class="actions">${steps}</ol>${after ? `<p class="muted small">${after}</p>` : ""}${more}`}</div>`;
+  };
   // BariStore's apps, then LiveContainer's ("lc " before their identifier: `baristore openjit lc APP`).
   const apps = (S.installed || []).slice().sort((a, b) => a.name.localeCompare(b.name)).map((a) => ({ id: a.bundle_id, name: a.name }));
   const inLc = lcApps().map((a) => ({ id: "lc " + a.bundle_id, name: a.name }));
   const pick = [...apps, ...inLc].find((a) => a.id === p.app) || apps[0] || inLc[0];
   const opts = (list) => list.map((a) => `<option value="${esc(a.id)}"${a === pick ? " selected" : ""}>${esc(a.name)}</option>`).join("");
-  const jit = pick ? `<li class="plain"><select class="pick" onchange="cur().app=this.value;render()" aria-label="${t("App")}">${opts(apps)}
-      ${inLc.length ? `<optgroup label="${t("In LiveContainer")}">${opts(inLc)}</optgroup>` : ""}</select></li>
-      ${vpn()}${run("baristore openjit " + pick.id, "Yes")}`
+  const jit = pick ? `${vpn()}${run("baristore openjit " + pick.id, "Yes")}`
     : `<li class="plain"><div class="muted small">${t("Install an app first.")}</div></li>`;
-  return pageHtml(t("Shortcuts"), `<p class="foot" style="padding-top:0">${t("Made once in the Shortcuts app, with {0}'s Execute Command and Execute Long Command.", APP)}</p>
-    <div class="sctabs" role="tablist" aria-label="${t("Shortcuts")}">${SHORTCUTS.map(([k, label]) =>
-      `<button role="tab" data-sc="${k}" aria-selected="${(p.card || "home") === k}" onclick="scShow(this.dataset.sc, true)">${t(label)}</button>`).join("")}</div>
-    <div class="sccards" onscroll="scScrolled(this)">
-    ${card("home", t("BariStore on the Home Screen"), t("Opens the store; while it runs, the running one."),
+  const picker = pick ? `<select class="pick" onchange="cur().app=this.value;render()" aria-label="${t("App")}">${opts(apps)}
+    ${inLc.length ? `<optgroup label="${t("In LiveContainer")}">${opts(inLc)}</optgroup>` : ""}</select>${profile(pick.id)}` : "";
+  return pageHtml(t("Shortcuts"), `<div class="sclist">
+    ${moduleShortcuts(card, runLong)}
+        ${card("home", t("BariStore on the Home Screen"), esc(APP),
       `${vpn(t("Optional: then it needs no tap. Set VPN: Connect, Clash Mi."))}${run("baristore", "Yes")}`,
       t("Name it BariStore, then ⓘ › Add to Home Screen."),
-      `<div class="scicon"><img src="icon.png" alt="BariStore" width="60" height="60"><span class="muted small">${t("Its icon: touch and hold it, Save to Photos, then choose it in Add to Home Screen.")}</span></div>`)}
+      `<div class="scicon"><img src="icon.png" alt="BariStore" width="60" height="60"><span class="muted small">${t("Its icon: touch and hold it, Save to Photos, then choose it in Add to Home Screen.")}</span></div>`,
+      profile(""))}
     ${card("refresh", t("Refresh all"), t("Renews every app for 7 more days, in the background."),
       `${vpn()}${runLong("baristore refresh")}${step(t("Show Notification"), t("With the result of Execute Long Command: BariStore's answer."))}`,
       t("A question only you can answer waits for BariStore's page."))}
     ${card("auto", t("Refresh by itself"), t("Runs Refresh all every day. Make Refresh all first."),
       `${step(t("Automation › New Automation"), t("Time of Day, Daily (or When Charger Is Connected), Run Immediately."))}
       ${step(t("Run Shortcut: Refresh all"))}`, t("Needs Wi-Fi with the loopback VPN; off Wi-Fi, the notification says so."))}
-    ${card("jit", t("Open an app with JIT"), t("Starts the app with JIT at once."), jit, pick ? t("Name it after the app, then ⓘ › Add to Home Screen.") : "")}
+    ${card("jit", t("Open an app with JIT"), t("Starts the app with JIT at once."), jit, pick ? t("Name it after the app, then ⓘ › Add to Home Screen.") : "", "", picker)}
     </div><div class="btns"><button class="btn sec" onclick="openShortcuts()">${t("Open Shortcuts")}</button></div>`);
 };
-/** The Shortcuts page's card: a button scrolls to it; a swipe moves the button along. */
-let scPinnedUntil = 0;
-function scSelect(name) {
-  cur().card = name;
-  document.querySelectorAll(".sctabs button").forEach((b) => {
-    b.setAttribute("aria-selected", String(b.dataset.sc === name));
-    const bar = b.parentElement;   // the button in view, without scrolling the page up or down
-    if (b.dataset.sc === name && (b.offsetLeft < bar.scrollLeft || b.offsetLeft + b.offsetWidth > bar.scrollLeft + bar.clientWidth))
-      bar.scrollTo({ left: b.offsetLeft - (bar.clientWidth - b.offsetWidth) / 2, behavior: "smooth" });
-  });
+function toggleShortcut(button) {
+  const card = button.closest(".shortcut"), key = card.dataset.sc;
+  const opening = button.getAttribute("aria-expanded") !== "true";
+  cur().card = opening ? key : "";
+  render();
+  revealSection(card, opening);
 }
-function scShow(name, smooth) {
-  const cards = $(".sccards"), card = cards?.querySelector(`[data-sc="${name}"]`);
-  if (!card) return;
-  scPinnedUntil = smooth ? Date.now() + 900 : 0;
-  cards.scrollTo({ left: card.offsetLeft - parseFloat(getComputedStyle(cards).paddingLeft),
-    behavior: smooth && !calm.matches ? "smooth" : "auto" });
-  scSelect(name);
+/** A card's Shortcut steps, under their disclosure. */
+function scDisclose(button) {
+  const p = cur(), k = button.dataset.sc;
+  p.shown = { ...p.shown, [k]: !p.shown?.[k] };
+  render();
+  revealSection(button.nextElementSibling || button.closest(".shortcut"), p.shown[k]);
 }
-let scFrame = 0;
-function scScrolled(cards) {
-  cancelAnimationFrame(scFrame);
-  scFrame = requestAnimationFrame(() => {
-    if (Date.now() < scPinnedUntil) return;
-    const at = cards.scrollLeft + parseFloat(getComputedStyle(cards).paddingLeft);
-    const all = [...cards.children];
-    const near = all.reduce((a, c) => Math.abs(c.offsetLeft - at) < Math.abs(a.offsetLeft - at) ? c : a, all[0]);
-    // At the end, the last card, even when it cannot reach the start.
-    const end = cards.scrollLeft + cards.clientWidth >= cards.scrollWidth - 2;
-    scSelect((end ? all[all.length - 1] : near).dataset.sc);
-  });
+/** Add to Home Screen (`app`: "" BariStore, "<bundle id>", "lc <bundle id>"): a profile for Safari to install, no Shortcut. */
+function addHome(app) {
+  haptic();
+  act("add_home", { app }).then((r) => { if (!r.ok) toast(r.message, true); });
 }
 async function copyText(text) {
   const r = await act("copy", { text });
@@ -308,7 +300,7 @@ VIEWS.certs = (p) => {
   const rows = (p.list || []).map((c) => `<div class="li">${sq("cert", c.current ? COLOURS.purple : COLOURS.grey)}<div class="grow"><div class="ell" dir="auto">${esc(c.name)}</div>
       <div class="muted small">${c.expires ? esc(t("until {0}", dateText(c.expires, true))) : ""}${c.current ? `${c.expires ? " · " : ""}${t("BariStore signs with it")}` : ""}</div></div>
       <button class="get" data-serial="${esc(c.serial)}" data-name="${esc(c.name)}" onclick="revokeCert(this.dataset.serial, this.dataset.name)">${t("Revoke")}</button></div>`).join("");
-  return pageHtml(t("Certificates"), `<p class="foot" style="padding-top:0">${t("Your Apple ID's development certificates. It has room for only a few: when an install says it is full, revoke one you no longer use here.")}</p>
+  return pageHtml(t("Apple certificates"), `<p class="foot" style="padding-top:0">${t("Your Apple ID's development certificates. It has room for only a few: when an install says it is full, revoke one you no longer use here.")}</p>
     <div class="card ics" style="margin-top:14px">${p.error && !p.list ? `<div class="empty">${esc(tr(p.error))}</div>` : !p.list ? `<div class="empty">${t("Loading…")}</div>`
       : rows || `<div class="empty">${t("None yet: BariStore makes one with the first install.")}</div>`}</div>
     ${p.list && p.at ? foot(p.error ? `${esc(t("As Apple listed them on {0}.", dateText(p.at, true)))} ${esc(tr(p.error))}` : t("Asking Apple…")) : ""}
@@ -326,12 +318,12 @@ function pickP12() {
       html: `<p class="ell b">${esc(name)}</p><p class="muted">${t("The password BariStore showed when it exported the file.")}</p>
         <input class="field" id="p12pass" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${t("Password")}">`,
       check: () => { password = ($("#p12pass")?.value || "").trim(); if (!password) toast("Enter the file's password.", true); return !!password; },
-      run: () => act("import_certificate", { base64, password }) });
+      run: () => actShown("import_certificate", { base64, password }) });
   });
 }
 function revokeCert(serial, name) {
   ask({ title: t("Revoke {0}?", name), message: t("Apps signed with it stop opening until they are installed again."), ok: t("Revoke"), danger: true,
-    run: async () => { await act("revoke_certificate", { serial }); } });
+    run: () => actShown("revoke_certificate", { serial }) });
 }
 
 // ---------------------------------------------------------------- help
@@ -350,9 +342,9 @@ VIEWS.report = (p) => {
       <textarea class="field" rows="7" maxlength="4000" placeholder="${bug ? t("What happened") : t("Your idea")}" oninput="cur().draft.text=this.value">${esc(d.text)}</textarea></div>
     ${lab(t("Photos"))}<div class="card"><div class="photos" id="photos">${photosHtml(d)}</div></div>
     ${foot(t("Up to {0} screenshots or photos. They are copied as you continue, to paste in the issue.", MAX_PHOTOS))}
-    ${bug ? `<div class="card" style="margin-top:14px">${toggleRow("draft:logs", t("Send logs"), t("The log has no password, token or key."), d.logs)}</div>` : ""}
-    ${foot(t("It opens on GitHub as a new issue for you to check and submit (a GitHub account is needed). Issues are public: your Apple ID, your name and your device's name are left out."))}
-    <div class="btns"><button class="btn" onclick="sendReport()">${t("Continue on GitHub")}</button></div>`);
+    ${bug ? `<div class="card" style="margin-top:14px">${toggleRow("draft:logs", t("Send logs"), t("Check the log before sharing."), d.logs)}</div>` : ""}
+    ${foot(t("Review and submit on GitHub. Issues are public."))}
+    <div class="btns"><button class="btn" onclick="sendReport()">${t("Review")}</button></div>`);
 };
 /** A report's photos (owner, 1.4.0-alpha.4): GitHub takes pictures only pasted or attached in its own page, so they
  *  are put on the clipboard as the report goes (WebKit writes PNG only), and the issue says where to paste them.
@@ -429,22 +421,22 @@ async function sideBySide(blobs) {
   imgs.forEach((img, i) => { g.drawImage(img, x, 0, widths[i], h); x += widths[i] + gap; });
   return new Promise((done, fail) => c.toBlob((b) => (b ? done(b) : fail(new Error("no PNG"))), "image/png"));
 }
-/** A problem's report says first what goes with it (owner, S32): Send logs on (as it starts), that the log goes,
- *  Continue or Cancel; off, that logs are off, with Turn on and continue. `asked`: the answer, in the tap that gave
- *  it (the photos go on the clipboard in it). */
-async function sendReport(asked) {
+/** Only open the exact report the author reviewed, even if the log grew meanwhile. */
+async function sendReport() {
   const p = cur(), d = p.draft, bug = p.type === "bug";
   if (!d.title.trim() && !d.text.trim()) { toast(bug ? "Write what happened first." : "Write your request first.", true); return; }
-  if (bug && !asked) {
-    if (d.logs) ask({ title: t("Logs are being sent"), message: t("The log goes with the report: it has no password, token or key, and your Apple ID, your name and your device's name are left out."),
-      ok: t("Continue"), run: () => sendReport(true) });
-    else ask({ title: t("Logs are off"), message: t("With the log, we can find and fix the problem much more easily. It has no password, token or key."),
-      ok: t("Turn on and continue"), run: () => { d.logs = true; render(); sendReport(true); },
-      other: { label: t("Continue without logs"), run: () => sendReport(true) } });
-    return;
-  }
-  const photos = d.photos || [], onClipboard = photos.length ? await copyPhotos(photos) : false;
-  const r = await act("report", { kind: p.type, title: d.title, text: d.text, logs: bug && d.logs, photos: onClipboard ? photos.length : 0 });
+  const photos = [...(d.photos || [])];
+  const data = { kind: p.type, title: d.title, text: d.text, logs: bug && d.logs, photos: photos.length };
+  const r = await actShown("report_preview", data);
+  if (!r.ok || p !== cur() || alertBox || photos.length !== (d.photos || []).length || photos.some((x, i) => x !== d.photos[i]) || d.title !== data.title || d.text !== data.text || (bug && d.logs) !== data.logs) return;
+  ask({ title: bug ? (d.logs ? t("Logs are being sent") : t("Logs are off")) : t("Review"),
+    message: t("Review and submit on GitHub. Issues are public."), ok: t("Continue on GitHub"),
+    html: `<pre class="preview" dir="auto">${esc(r.preview)}</pre>`,
+    run: () => openReport(p, data, photos, r.token) });
+}
+async function openReport(p, data, photos, token) {
+  const onClipboard = photos.length ? await copyPhotos(photos) : false;
+  const r = await act("report", { ...data, token });
   if (!r.ok) { toast(r.message, true); return; }
   if (r.opened) { photos.forEach((x) => URL.revokeObjectURL(x.url)); drafts[p.type] = null; goBack(); }
   toast(tr(r.message) + (!photos.length ? "" : onClipboard && !r.copied ? " " + t("The photos are copied: paste them in the issue.")
@@ -471,9 +463,9 @@ async function copyLog() {
 }
 
 // ---------------------------------------------------------------- storage and about
-let cacheBytes = null, ipaBytes = null;
+let cacheBytes = null, ipaBytes = null, offlineBytes = 0;
 const mb = (bytes) => `<span dir="ltr">${Math.round(bytes / 1e6)} MB</span>`;
-async function loadCacheSize() { const r = await act("cache_size"); if (r.ok) { cacheBytes = r.cache; ipaBytes = r.ipas; render(); } }
+async function loadCacheSize() { const r = await act("cache_size"); if (r.ok) { cacheBytes = r.cache; ipaBytes = r.ipas; offlineBytes = r.offline || 0; render(); } }
 OPEN.storage = () => loadCacheSize();
 async function clearFiles(action) { const r = await act(action); toast(r.message, !r.ok); loadCatalog(); loadCacheSize(); }
 /** Clear cache keeps the IPAs installed apps are signed from; Clear stored IPAs deletes only those. */
@@ -485,13 +477,29 @@ function confirmClearIpas() {
   ask({ title: t("Clear stored IPAs?"), message: t("Deletes the IPA BariStore keeps for each installed app. The apps stay, but without their IPA: Increased Memory Limit or a new icon waits for the next update, a new certificate downloads the app again, and an IPA you added must be added again."),
     ok: t("Clear stored IPAs"), danger: true, run: () => clearFiles("clear_ipas") });
 }
+function clearOffline() {
+  ask({ title: t("Clear offline sources?"), message: t("Source addresses stay. Apps and news reload online."),
+    ok: t("Clear"), danger: true, run: () => clearFiles("clear_offline") });
+}
 VIEWS.storage = () => pageHtml(t("Storage"), `<div class="card ics">
     <button class="li tap" onclick="confirmClearCache()">${sq("image", COLOURS.blue)}<span class="grow t">${t("Clear cache")}</span>
       <span class="val">${cacheBytes != null ? mb(cacheBytes) : ""}</span></button>
+    <button class="li tap" onclick="clearOffline()">${sq("layers", COLOURS.indigo)}<span class="grow t">${t("Offline sources")}</span>
+      <span class="val">${cacheBytes != null ? mb(offlineBytes) : ""}</span></button>
     <button class="li tap danger" onclick="confirmClearIpas()">${sq("ipa", COLOURS.red)}<span class="grow t">${t("Clear stored IPAs")}</span>
       <span class="val">${ipaBytes != null ? mb(ipaBytes) : ""}</span></button></div>`);
 async function reset() {
-  await act("reset");
+  await saving;
+  if (!(await actShown("reset")).ok) return;
+  try { for (const k of ["last", "nav"]) sessionStorage.removeItem(k); localStorage.removeItem("seen-news"); } catch (e) {}
+  seenNews.clear();
+  for (const key of Object.keys(drafts)) {
+    drafts[key]?.photos?.forEach((x) => URL.revokeObjectURL(x.url));
+    delete drafts[key];
+  }
+  C = { apps: [], sources: [], news: [], suggested: [] };
+  cacheBytes = ipaBytes = savedCatalog = oversizedCatalog = lastSaved = null;
+  offlineBytes = 0;
   for (const k of TABS) stacks[k] = [{ kind: "home" }];
   stacks.setup = [{ kind: "setup" }];
   tab = "featured";
@@ -513,12 +521,13 @@ VIEWS.donate = () => pageHtml(t("Support BariStore"), `<div class="card"><div cl
     <div class="card ics" style="margin-top:22px">
       ${navRow(`openOut('${DONATE.coffee}')`, sq("cup", COLOURS.orange), "Buy me a coffee")}
       ${navRow(`openOut('${DONATE.sponsors}')`, sq("heart", COLOURS.pink), "GitHub Sponsors")}</div>
+    ${supporterRows()}
     ${foot(t("Thank you! Telling a friend about BariStore helps too."))}`);
 VIEWS.about = () => pageHtml(t("About"), `<div class="card"><div class="li"><img src="logo.png" alt="" width="44" height="44" style="border-radius:11px">
       <div class="grow"><div class="b">BariStore</div><div class="muted small">${ver(S.version)} · ${esc(APP)}</div></div></div></div>
     <div class="card ics" style="margin-top:22px">
-      <button class="li tap act" onclick="act('update')">${sq("update", COLOURS.blue)}<span class="grow t">${t("Update BariStore")}</span></button></div>
+      <button class="li tap act" onclick="actShown('update')">${sq("update", COLOURS.blue)}<span class="grow t">${t("Update BariStore")}</span></button></div>
     <div class="card" style="margin-top:22px">
       <button class="li tap danger" onclick="confirmReset()"><span class="grow t">${t("Reset BariStore")}</span></button>
       <button class="li tap danger" onclick="quit()"><span class="grow t">${t("Quit BariStore")}</span></button></div>
-    ${foot(t("MIT licence. No accounts, no analytics: BariStore talks only to Apple, the anisette server and the sources you add."))}`);
+    ${foot(t("MIT licence. No tracking. Optional features contact their configured services."))}`);

@@ -3,7 +3,7 @@
  *  a quick tap too (:active lasts as long as the finger, too short to see on a tap); a press that turns into a
  *  scroll lets go at once. */
 const PRESSABLE = ".btn, .get, .circ, .li.tap, .lock, .hero, .choice, .seg button, .chiprow button, .menu button, .alert .acts button, "
-  + ".back, .sctabs button, .lclink, .banner, .shots .pic, .ncard, .nrow, .textbtn, select.pick, .langpick, .acct, #side .it, "
+  + ".back, .lclink, .banner, .shots .pic, .ncard, .nrow, .textbtn, select.pick, .langpick, .acct, #side .it, "
   + ".viewer .x, .desc .morebtn, .switch, #tabs button, #exit .half";
 let pressed = null;
 function letGo(now) {
@@ -41,8 +41,6 @@ let scope = null;
 const $ = (s) => scope?.querySelector(s) || document.querySelector(s);
 /** Reduce Motion: what moves by script (the Shortcuts' cards, a scroll) moves at once. */
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
-/** An iPad's width (or a wide a-Shell window): a sidebar instead of the tab bar. */
-const wide = matchMedia("(min-width: 900px)");
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 /** A version, escaped, read left to right also in Arabic ("1.5.0-alpha.1" would show "alpha.1-1.5.0" there). */
 const ver = (v) => `<bdi dir="ltr">${esc(v)}</bdi>`;
@@ -77,11 +75,18 @@ async function act(action, extra = {}, after = true) {
     return { ok: false, message: notAnswering() };
   }
 }
+/** An action whose refusal (BariStore busy, not answering) is shown at the top; the answer comes back. */
+async function actShown(action, extra, after) {
+  const r = await act(action, extra, after);
+  if (!r.ok) toast(r.message, true);
+  return r;
+}
 /** A word at the top: `bad` for what went wrong. */
 function toast(msg, bad) {
   document.querySelectorAll(".toast").forEach((el) => el.remove());
   const el = document.createElement("div");
   el.className = "toast";
+  el.setAttribute("role", bad ? "alert" : "status");
   el.innerHTML = `<span class="ok${bad ? " bad" : ""}">${ic(bad ? "x" : "check")}</span><span></span>`;
   el.lastChild.textContent = tr(msg);
   document.body.appendChild(el);
@@ -100,13 +105,11 @@ const P = {
   star: '<path d="M12 3.85l2.6 5.6 6.1.6-4.6 4.1 1.3 6-5.4-3.1-5.4 3.1 1.3-6-4.6-4.1 6.1-.6z"/>',
   news: '<rect x="3" y="4" width="14" height="16" rx="2.5"/><path d="M17 8h2a2 2 0 0 1 2 2v7.5a2.5 2.5 0 0 1-2.5 2.5H7"/><path d="M7 8.5h6M7 12h6M7 15.5h4"/>',
   grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',
-  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   refresh: '<path d="M20 11.78A8 8 0 1 1 17.6 6.28"/><path d="M20 4.28v5h-5"/>',
   right: '<path d="M9 6l6 6-6 6"/>', left: '<path d="M15 5l-7 7 7 7"/>', down: '<path d="M6 9l6 6 6-6"/>',
   bolt: '<path d="M13 2.5L4.5 14H11l-1 7.5L19.5 10H13z"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
-  key: '<circle cx="8" cy="16" r="4"/><path d="M11 13l9-9M17 7l3 3"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
   sliders: '<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
   moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
@@ -130,7 +133,6 @@ const P = {
   chat: '<path d="M4 4.5h16v11H9l-5 4z"/>',
   heart: '<path d="M12 18.98s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 8.98c0 5.6-7 10-7 10z"/>',
   cup: '<path d="M4.75 9.75h11v4.5a5.5 5.5 0 0 1-5.5 5.5h0A5.5 5.5 0 0 1 4.75 14.25z"/><path d="M15.75 11.25h1.2a2.3 2.3 0 0 1 0 4.6H15.35M8.25 4.25v2.5M12.25 4.25v2.5"/>',
-  dots: '<circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/>',
   phone: '<rect x="6.5" y="2.5" width="11" height="19" rx="3"/><path d="M11 18.5h2"/>',
   idc: '<rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="9" cy="11" r="2"/><path d="M6 16a3 3 0 0 1 6 0M15 10h3M15 13h3"/>',
   cpu: '<rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9.5 2.5v3.5M14.5 2.5v3.5M9.5 18v3.5M14.5 18v3.5M2.5 9.5H6M2.5 14.5H6M18 9.5h3.5M18 14.5h3.5"/>',
@@ -141,12 +143,10 @@ const P = {
   shield: '<path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/>',
   warn: '<path d="M12 3.75l9.5 16.5h-19z"/><path d="M12 10.25v4.5M12 17.75h.01"/>',
   server: '<rect x="3.5" y="4" width="17" height="7" rx="2"/><rect x="3.5" y="13" width="17" height="7" rx="2"/><path d="M7.5 7.5h.01M7.5 16.5h.01"/>',
-  lock: '<rect x="5" y="10.25" width="14" height="10" rx="2.5"/><path d="M8 10.25V7.75a4 4 0 0 1 8 0v2.5"/>',
   person: '<circle cx="12" cy="7.5" r="4"/><path d="M4 20.5a8 8 0 0 1 16 0"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   grip: '<path d="M5 8h14M5 12h14M5 16h14"/>',
   import: '<path d="M12 3v12M8 11l4 4 4-4"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/>',
-  tag: '<path d="M3.5 12.5V4.5a1 1 0 0 1 1-1h8l8 8-9 9z"/><circle cx="8" cy="8" r="1.3"/>',
 };
 const ic = (n, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[n] || ""}</svg>`;
 const chev = () => ic("right", "chev");
@@ -156,8 +156,8 @@ const COLOURS = { blue: "#0A84FF", green: "#30B158", orange: "#FF9500", red: "#F
   pink: "#FF2D55", teal: "#30A8C2", yellow: "#F2B300", grey: "#8E8E93", brand: "#15337F", mint: "#00C7BE", brown: "#A2845E" };
 
 // ---------------------------------------------------------------- helpers
-function applyTheme(theme) {
-  theme = theme || S?.settings?.theme || "system";
+function applyTheme() {
+  const theme = S?.settings?.theme || "system";
   const r = document.documentElement;
   if (theme === "system") r.removeAttribute("data-theme");
   else r.setAttribute("data-theme", theme);
@@ -330,16 +330,31 @@ function wantedLanguage() {
   return set && LANGUAGES.some(([c]) => c === set) ? set : languageOf([...(S?.languages || []), ...(navigator.languages || [navigator.language])]);
 }
 /** Loads the catalog of `code` (once it changed) and draws the page again. */
-async function useLanguage(code) {
+let languageRequest = 0, retryLanguage = 0;
+async function useLanguage(code, attempt = 0) {
+  const request = ++languageRequest;
+  clearTimeout(retryLanguage);
   if (code === LANG_CODE) return;
   let catalog = {};
   if (code !== "en") {
-    try { catalog = await (await timed(T + "/lang/" + code + ".json", {}, 10000)).json(); } catch (e) { return; }
+    try {
+      const response = await timed(T + "/lang/" + code + ".json", {}, 10000);
+      if (!response.ok) throw new Error("language");
+      catalog = await response.json();
+      if (!catalog || typeof catalog.Done !== "string") throw new Error("language");
+    }
+    catch (e) {
+      if (request === languageRequest && attempt < 3)
+        retryLanguage = setTimeout(() => useLanguage(wantedLanguage(), attempt + 1), 600 * 2 ** attempt);
+      return;
+    }
   }
+  if (request !== languageRequest || code !== wantedLanguage()) return;
   applyLanguage(code, catalog);
   if (S) render();
 }
 function applyLanguage(code, catalog) {
+  translations.clear();
   LANG = catalog; LANG_CODE = code;
   pluralRules = new Intl.PluralRules(locale());
   LANG_PATTERNS = Object.keys(catalog).filter((k) => /\{\d\}/.test(k)).map((k) => {
@@ -357,11 +372,21 @@ function applyLanguage(code, catalog) {
 }
 function fill(text, args) { return args.length ? text.replace(/\{(\d)\}/g, (m, i) => args[+i] ?? m) : text; }
 function t(text, ...args) {
-  const v = LANG[text];
+  const v = moduleText(text) || LANG[text];
   return fill(typeof v === "string" && v ? v : text, args);
 }
 /** What BariStore says, translated: the whole text, else its pattern, else sentence by sentence. */
+const translations = new Map();
 function tr(text) {
+  if (!text || LANG_CODE === "en" || typeof text !== "string" || text.length < 80 || text.length > 12000)
+    return translateText(text);
+  if (translations.has(text)) return translations.get(text);
+  const translated = translateText(text);
+  if (translations.size >= 128) translations.delete(translations.keys().next().value);
+  translations.set(text, translated);
+  return translated;
+}
+function translateText(text) {
   if (!text || LANG_CODE === "en") return text || "";
   text = String(text);
   const whole = trOne(text);
@@ -380,7 +405,7 @@ function tr(text) {
   return parts.map((p, i) => i % 2 && p === " " && /[。！？]$/.test(parts[i - 1]) ? "" : p).join("");
 }
 function trOne(text) {
-  const v = LANG[text];
+  const v = moduleText(text) || LANG[text];
   if (typeof v === "string" && v) return v;
   for (const p of LANG_PATTERNS) {
     const m = p.re.exec(text);
@@ -454,17 +479,18 @@ function ringIcon(app, left, size = "i44") {
 }
 function toggleRow(id, label, note, on, disabled, icon = "") {
   return `<div class="li">${icon}<div class="grow"><div>${label}</div>${note ? `<div class="muted small">${note}</div>` : ""}</div>
-    <label class="switch"><input type="checkbox" switch data-id="${id}" ${on ? "checked" : ""} ${disabled ? "disabled" : ""}
+    <label class="switch"><input type="checkbox" switch aria-label="${esc(label)}" data-id="${id}" ${on ? "checked" : ""} ${disabled ? "disabled" : ""}
       onchange="toggled(this.dataset.id, this.checked)"><span></span></label></div>`;
 }
 /** A row that opens a page. */
-function navRow(onclick, icon, label, value = "", extra = "") {
-  return `<button class="li tap" onclick="${onclick}" ${extra}>${icon}<span class="grow t ell">${label}</span>${value !== "" ? `<span class="val ell">${value}</span>` : ""}${chev()}</button>`;
+function navRow(onclick, icon, label, value = "") {
+  return `<button class="li tap" onclick="${onclick}">${icon}<span class="grow t ell">${label}</span>${value !== "" ? `<span class="val ell">${value}</span>` : ""}${chev()}</button>`;
 }
 /** A setting tapped and not saved yet: the state a poll brings meanwhile keeps it, so its switch does not slide
  *  back and forth. */
 const pendingSettings = {};
 function toggled(id, value) {
+  if (id.startsWith("mod:")) return moduleToggle(id.split(":"), value);
   if (id.startsWith("opt:")) { cur().opts[id.slice(4)] = value; render(); return; }
   if (id.startsWith("page:")) { cur()[id.slice(5)] = value; render(); return; }
   if (id.startsWith("draft:")) { cur().draft[id.slice(6)] = value; return; }
@@ -475,13 +501,26 @@ function toggled(id, value) {
   if (id === "cellular_refresh") render();
 }
 /** Settings changed on the page at once, kept over the polls until BariStore has them; put back if it refused. */
+let saving = Promise.resolve(), settingSeq = 0;
+const lastWrite = {};
 function saveSettings(patch) {
+  const seq = ++settingSeq;
   Object.assign(S.settings, patch);
   Object.assign(pendingSettings, patch);
-  return act("settings", { settings: patch }).then((r) => {
-    if (!r.ok) { for (const k in patch) delete pendingSettings[k]; rev = ""; poll(); }
+  for (const k of Object.keys(patch)) lastWrite[k] = seq;
+  saving = saving.then(async () => {
+    const settings = Object.fromEntries(Object.entries(patch).filter(([k]) => lastWrite[k] === seq));
+    if (!Object.keys(settings).length) return { ok: true };
+    const r = await act("settings", { settings }, false);
+    for (const k of Object.keys(settings)) {
+      if (lastWrite[k] === seq) delete pendingSettings[k];
+    }
+    if (!r.ok) toast(r.message, true);
+    rev = "";
+    await poll();
     return r;
   });
+  return saving;
 }
 /** A file picker. Its input stays in the page until it answers: iOS can drop a detached one, and its change event
  *  with it, while it copies a big file out of Files. */

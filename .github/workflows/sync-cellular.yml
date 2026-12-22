@@ -66,15 +66,62 @@ jobs:
           MERGE_EXIT=$?
           set -e
 
-          # Auto-resolve trivial baristore/__init__.py conflict (take upstream VERSION, keep fork REPOSITORY)
+          # Auto-resolve trivial baristore/__init__.py, baristore/lang/*.json, and upstream-only workflow conflicts
           if [ "$MERGE_EXIT" -ne 0 ]; then
-            CONFLICTS="$(git diff --name-only --diff-filter=U)"
-            if [ "$CONFLICTS" = "baristore/__init__.py" ]; then
-              git checkout --theirs baristore/__init__.py
-              git add baristore/__init__.py
+            python3 - <<'PY'
+          import json, subprocess
+
+          CELLULAR_KEYS = [
+              "Cellular refresh",
+              "Automatically toggle mobile data via Shortcuts when off Wi-Fi.",
+              "Turn Off shortcut",
+              "Turn On shortcut",
+              "Turn Off delay",
+              "Turn On delay",
+              "Reset defaults",
+              "Make two Shortcuts (TurnOffData and TurnOnData) that toggle Cellular Data and open {0}.",
+              "Name of the shortcut in the Shortcuts app.",
+              "Seconds to wait after running the shortcut.",
+              "Save",
+          ]
+          UPSTREAM_ONLY = {
+              ".github/workflows/altsource.yml",
+              ".github/workflows/anisette.yml",
+              ".github/workflows/supporters.yml",
+          }
+          conflicts = [f for f in subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=U"]
+          ).decode().splitlines() if f]
+
+          for path in conflicts:
+              if path == "baristore/__init__.py":
+                  subprocess.check_call(["git", "checkout", "--theirs", path])
+                  subprocess.check_call(["git", "add", path])
+              elif path in UPSTREAM_ONLY:
+                  subprocess.check_call(["git", "rm", "-f", path])
+              elif path.startswith("baristore/lang/") and path.endswith(".json"):
+                  ours = json.loads(subprocess.check_output(["git", "show", f"HEAD:{path}"]).decode("utf-8"))
+                  theirs = json.loads(subprocess.check_output(["git", "show", f"FETCH_HEAD:{path}"]).decode("utf-8"))
+                  for k in CELLULAR_KEYS:
+                      if k in ours and k not in theirs:
+                          theirs[k] = ours[k]
+                  with open(path, "w", encoding="utf-8") as f:
+                      json.dump(theirs, f, ensure_ascii=False, indent=2)
+                      f.write("\n")
+                  subprocess.check_call(["git", "add", path])
+          PY
+            REMAINING="$(git diff --name-only --diff-filter=U)"
+            if [ -z "$REMAINING" ]; then
               MERGE_EXIT=0
             fi
           fi
+
+          # Always keep upstream-only workflows out of the fork
+          for wf in .github/workflows/altsource.yml .github/workflows/anisette.yml .github/workflows/supporters.yml; do
+            if [ -f "$wf" ]; then
+              git rm -f "$wf"
+            fi
+          done
 
           if [ "$MERGE_EXIT" -ne 0 ]; then
             CONFLICTS="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"

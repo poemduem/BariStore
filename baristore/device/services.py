@@ -5,10 +5,12 @@ installation_proxy, house_arrest, misagent, heartbeat and lockdown GetValue."""
 import os
 import plistlib
 import struct
+import threading
 import time
 import uuid
 
 from ..log import line as log
+from .tcp import TcpError
 
 LOCKDOWN = ("com.apple.mobile.lockdown.remote.trusted", "com.apple.mobile.lockdown.remote.untrusted")
 AFC = ("com.apple.afc.shim.remote",)
@@ -20,6 +22,10 @@ HEARTBEAT = ("com.apple.mobile.heartbeat.shim.remote",)
 
 class ServiceError(Exception):
     pass
+
+
+class InstallUnconfirmed(ServiceError):
+    """The install was submitted, but its final reply was lost."""
 
 
 class ServiceConn:
@@ -56,7 +62,9 @@ class ServiceConn:
         if n == 0 or n > 64 << 20:
             raise ServiceError("bad plist length %d" % n)
         try:
-            d = plistlib.loads(self.conn.read_exact(n, timeout))
+            # The length is read: the body is read whole, whatever `timeout` (heartbeat's is short), or the
+            # next message would start in the middle of this one.
+            d = plistlib.loads(self.conn.read_exact(n, max(timeout, 60)))
         except plistlib.InvalidFileException as e:
             raise ServiceError(str(e)) from e
         if not isinstance(d, dict):
@@ -85,7 +93,7 @@ def heartbeat(session, done):
             if d.get("Command") == "SleepyTime":
                 log("heartbeat: the device goes to sleep")
                 return
-            if "Interval" in d:
+            if "Interval" in d or d.get("Command") == "Marco":
                 s.send({"Command": "Polo"})
     finally:
         s.close()
@@ -211,6 +219,25 @@ class Afc:
 # --- installation_proxy -----------------------------------------------------------
 
 def install(session, ipa, progress):
+    """Keep the device's service connections alive through upload and verification."""
+    done = threading.Event()
+
+    def keep_alive():
+        try:
+            heartbeat(session, done)
+        except Exception as error:
+            if not done.is_set():
+                log("install: heartbeat unavailable: %s" % error)
+
+    if HEARTBEAT[0] in getattr(session, "services", {}):
+        threading.Thread(target=keep_alive, daemon=True, name="install-heartbeat").start()
+    try:
+        _install(session, ipa, progress)
+    finally:
+        done.set()
+
+
+def _install(session, ipa, progress):
     """Uploads the IPA at `ipa` (read from the file a piece at a time) to
     /PublicStaging and installs it as a developer package."""
     remote = "/PublicStaging/baristore-%s.ipa" % uuid.uuid4().hex[:12]
@@ -222,8 +249,14 @@ def install(session, ipa, progress):
             afc.mkdir("/PublicStaging")
         except ServiceError:
             pass
+        def sent(done, total):
+            if done >= total:
+                progress("Preparing", None)
+            else:
+                progress("Sending", done * 100 // total)
+
         with open(ipa, "rb") as f:
-            afc.write_file(remote, f, size, lambda done, total: progress("Sending", done * 100 // max(total, 1)))
+            afc.write_file(remote, f, size, sent)
     finally:
         afc.close()
     secs = max(time.monotonic() - started, 0.001)
@@ -232,16 +265,39 @@ def install(session, ipa, progress):
         s = ServiceConn.open(session, INSTALL)
         try:
             s.send({"Command": "Install", "ClientOptions": {"PackageType": "Developer"}, "PackagePath": remote})
+            progress("Installing", None)
+            highest, phase = 0, ""
             while True:
-                reply = s.recv(timeout=300)
+                try:
+                    reply = s.recv(timeout=300)
+                except (TcpError, TimeoutError) as e:
+                    log("install: lost installation_proxy reply after %.1f s: %s" % (time.monotonic() - started, e))
+                    raise InstallUnconfirmed("Could not confirm installation. Check the device before retrying.") from e
                 if "Error" in reply:
                     raise ServiceError("install failed: %s %s" % (reply.get("Error") or "error",
                                                                    reply.get("ErrorDescription") or ""))
                 status = reply.get("Status") or ""
                 if status == "Complete":
+                    if highest < 100:
+                        progress("Finishing", None)
                     return
+                # iOS may omit the percentage, repeat it or restart it at a
+                # new substep. Never turn an absent measurement into zero.
                 pct = reply.get("PercentComplete")
-                progress(status, pct if isinstance(pct, int) else 0)
+                previous = highest
+                if type(pct) is int and highest < pct <= 100:
+                    highest = pct
+                if highest == 100:
+                    if previous < 100:
+                        progress("Finishing", None)
+                    continue
+                stage = {"ExtractingPackage": "Extracting", "InspectingPackage": "Verifying",
+                         "VerifyingApplication": "Verifying", "VerifyingPackage": "Verifying",
+                         "InstallingApplication": "Installing", "RegisteringApplication": "Registering",
+                         "PostflightingApplication": "Registering"}.get(status, phase)
+                if stage != phase or highest != previous:
+                    phase = stage
+                    progress(phase or "Installing", highest or None)
         finally:
             s.close()
     finally:

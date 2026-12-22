@@ -57,20 +57,20 @@ def write_private(target, data):
     """Writes `data` whole or not at all (pairing records, sessions, keys):
     to a file beside it, then in its place, readable by this user only."""
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    tmp = target + ".tmp"
+    tmp = target + "." + os.urandom(6).hex() + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data if isinstance(data, (bytes, bytearray)) else data.encode())
             f.flush()
             os.fsync(f.fileno())
+        os.replace(tmp, target)
     except BaseException:
         try:
             os.remove(tmp)
         except OSError:
             pass
         raise
-    os.replace(tmp, target)
 
 
 _read_cache = {}
@@ -116,13 +116,13 @@ def read_text(name, default=""):
 # as the team is, on for a free one and off for a paid one (feature 14);
 # Keep the original identifier for a certificate's installs, issue 57),
 # whether setup is done, the anisette server chosen in Options ("" =
-# automatic), the anisette servers the user added, and the sources whose
-# news is off.
-DEFAULTS = {"theme": "system", "language": "", "oled": False, "increased_memory": False, "remove_extensions": False,
-            "install_main_profile": "", "keep_id": True, "setup_done": False, "anisette": "", "anisette_servers": [],
-            "jit_scripts": {}, "news_off": [], "cellular_refresh": False,
-            "cellular_off_shortcut": "TurnOffData", "cellular_on_shortcut": "TurnOnData",
-            "cellular_off_delay": 1.0, "cellular_on_delay": 1.0}
+# automatic), the anisette servers the user added, the sources whose news
+# is off, and cellular refresh settings.
+DEFAULTS = {"theme": "system", "language": "", "oled": True, "increased_memory": False,
+            "remove_extensions": False, "install_main_profile": "", "keep_id": True, "setup_done": False,
+            "anisette": "", "anisette_servers": [], "jit_scripts": {}, "news_off": [],
+            "cellular_refresh": False, "cellular_off_shortcut": "TurnOffData",
+            "cellular_on_shortcut": "TurnOnData", "cellular_off_delay": 1.0, "cellular_on_delay": 1.0}
 
 _settings_lock = threading.Lock()
 
@@ -140,8 +140,11 @@ def _merge(into, patch):
 
 
 def settings():
+    return normalized_settings(read_json(path("settings.json")))
+
+
+def normalized_settings(saved):
     s = json.loads(json.dumps(DEFAULTS))
-    saved = read_json(path("settings.json"))
     if saved is not None:
         _merge(s, json.loads(json.dumps(saved)))
         # Up to 1.4.4 Use main profile was on unless turned off (`main_profile`): off stays off.

@@ -21,12 +21,15 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import BRANCH, REPOSITORY, ashell, bridge as bridge_mod, icons, install, links, state, store, switch
+from .apple import anisette
 from .device import session as session_mod
 from .log import line as log
 from .sign import bundle
 
 HEAD_WAIT = 15      # a request's head must come this soon (browsers open connections ahead of need)
 BODY_WAIT = 60      # an upload that sends nothing for this long has stopped
+# What a web view that drops a request it no longer needs (a poll cut short) makes of a connection.
+DROPPED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout, TimeoutError)
 PIECE = 4 << 20
 # The photos a report may carry (the page's limit too).
 PHOTOS = 4
@@ -34,7 +37,7 @@ PHOTOS = 4
 PAGE_FILES = {name: kind for kind, names in (
     ("text/css; charset=utf-8", ("base.css", "screens.css")),
     ("text/javascript; charset=utf-8", ("core.js", "nav.js", "dialogs.js", "setup.js", "store.js", "sources.js",
-                                        "mine.js", "options.js", "links.js", "boot.js"))) for name in names}
+                                        "mine.js", "options.js", "links.js", "modules.js", "boot.js"))) for name in names}
 # BariStore's loopback profile for Clash Mi (docs/loopback.yaml), from the branch this build updates from.
 LOOPBACK_PROFILE = "https://raw.githubusercontent.com/%s/%s/docs/loopback.yaml" % (REPOSITORY, BRANCH)
 
@@ -48,8 +51,7 @@ class Server(ThreadingHTTPServer):
         # short when a-Shell goes to the background): no traceback for that.
         import sys
         e = sys.exc_info()[1]
-        if not isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout,
-                              TimeoutError)):
+        if not isinstance(e, DROPPED):
             log("web: %s" % e)
 
 
@@ -63,8 +65,8 @@ class Share:
     lock = threading.Lock()
     port = 0
 
-    def __init__(self, path):
-        self.path, self.size = path, os.path.getsize(path)
+    def __init__(self, path, kind="application/octet-stream"):
+        self.path, self.size, self.kind = path, os.path.getsize(path), kind
         self.id = os.urandom(16).hex()
         self.name = os.path.basename(path)
         self.bytes, self.whole = 0, False
@@ -72,7 +74,7 @@ class Share:
             Share.shares[self.id] = self
 
     def url(self):
-        return "http://127.0.0.1:%d/share/%s/%s" % (Share.port, self.id, self.name)
+        return "http://127.0.0.1:%d/share/%s/%s" % (Share.port, self.id, urllib.parse.quote(self.name))
 
     def sent(self):
         return self.bytes
@@ -105,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout, TimeoutError):
+        except DROPPED:
             pass
 
     def _json(self, value):
@@ -136,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self, most):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > most:
+        if n < 0 or n > most:
             self._send(413)
             return None
         self.connection.settimeout(BODY_WAIT)
@@ -217,6 +219,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "icon": name, "url": icons.custom_icon_url(name)})
             except (ValueError, OSError) as e:
                 return self._json({"ok": False, "message": str(e)})
+        if route == "/api/part":
+            if not 0 <= int(self.headers.get("Content-Length") or 0) <= 16 << 20:
+                return self._send(413)
+            try:
+                return self._json(self._part(urllib.parse.parse_qs(query)))
+            except (OSError, ValueError, KeyError, IndexError):
+                return self._json({"ok": False, "message": "Sending failed."})
         if route.startswith("/api/upload"):
             return self._json(self._upload())
         if route == "/api/picture":
@@ -234,7 +243,8 @@ class Handler(BaseHTTPRequestHandler):
             # The page went hidden (a beacon): another app came in front (ashell.open_url);
             # "left": it was left, for a-Shell's terminal or a reload (Web.watch).
             # "quit": the exit screen went hidden (a-Shell's own swipe at its edge, or a-Shell went away).
-            self._body(1 << 10)
+            if self._body(1 << 10) is None:
+                return
             app.hidden_at = time.time()
             if query in ("left", "quit"):
                 self.server.web.left_at = app.hidden_at
@@ -295,12 +305,51 @@ class Handler(BaseHTTPRequestHandler):
         if failure:
             os.remove(path)
             return {"ok": False, "message": failure}
+        return self._uploaded(path, n, started)
+
+    def _part(self, q):
+        """Bound each WebKit request. Only append at the expected 64-bit
+        offset, and never expose a partial file as an installable IPA."""
+        web = self.server.web
+        key = q["id"][0]
+        if not re.fullmatch("[a-f0-9]{32}", key):
+            raise ValueError
+        d = state.path("ipas")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "upload-" + key + ".partial")
+        part = self._body(16 << 20)
+        if part is None:
+            raise ValueError
+        with web.upload_lock:
+            if "cancel" in q:
+                if os.path.exists(path):
+                    os.remove(path)
+                return {"ok": True}
+            offset, total = int(q["offset"][0]), int(q["total"][0])
+            if not part or not 0 <= offset < offset + len(part) <= total:
+                raise ValueError
+            if offset and (os.path.islink(path) or os.path.getsize(path) != offset):
+                raise ValueError
+            try:
+                with open(path, "ab" if offset else "xb") as f:
+                    f.write(part)
+                if offset+len(part) < total:
+                    return {"ok": True, "next": offset+len(part)}
+                target = os.path.join(d, "added-%s.ipa" % os.urandom(6).hex())
+                os.replace(path, target)
+            except OSError:
+                if os.path.isfile(path):
+                    os.remove(path)
+                return {"ok": False, "message": "Cannot save the file (is the device full?)."}
+        return self._uploaded(target, total, None)
+
+    def _uploaded(self, path, n, started):
         try:
             info = bundle.peek(path)
         except bundle.BundleError as e:
             os.remove(path)
             return {"ok": False, "message": str(e)}
-        log("upload: %s %s (%d MB in %.1f s)" % (info.id, info.version, n // 1000000, time.monotonic() - started))
+        log("upload: %s %s (%d MB in %.1f s)" % (info.id, info.version, n // 1000000, time.monotonic() - started if started else 0))
         return {"ok": True, "path": path, "name": info.name, "bundle_id": info.id, "version": info.version,
                 "size": n, "icon_url": icons.ipa_icon_url(path),
                 "info": {"extensions": info.extensions, "removable": info.removable}}
@@ -313,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404)
         try:
             self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Type", share.kind)
             self.send_header("Content-Length", str(share.size))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -330,7 +379,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             if done == share.size:
                 share.whole = True
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout, TimeoutError):
+        except DROPPED:
             pass
 
 
@@ -348,6 +397,7 @@ class Web:
         self.bridge = bridge or bridge_mod.Bridge()
         self.server = None
         self.stopped = threading.Event()
+        self.upload_lock = threading.Lock()
         self.guard = threading.Lock()       # the listener is made again (watch) or closed (stop), never both
         self.asked_at = self.left_at = 0.0      # the page's last request (not a beacon), its last leaving
         self.shown_at = 0.0                     # the page's last ask for the state while it was shown
@@ -400,8 +450,12 @@ class Web:
         blank (M16; the owner's white page of 1.3.5). Two misses in a row
         make the listener again too."""
         misses, last, asked, back, there = 0, time.time(), time.time(), 0.0, False
+        feed_check = 0
         while not self.stopped.wait(self.tick):
             now = time.time()
+            if now >= feed_check and self.front():
+                feed_check = now + 600
+                threading.Thread(target=anisette.refresh, daemon=True, name="anisette-list").start()
             if now - last > self.gap:
                 log("web: a-Shell was stopped for %d s" % (now - last))
                 back, there = now, self.asked_at > self.left_at
@@ -500,6 +554,14 @@ class Web:
                         return
 
 
+def bridge_follows(web):
+    """The theme the page saved, in BariStore's own view."""
+    try:
+        web.bridge.look(state.settings()["theme"])
+    except Exception as e:
+        log("page: the bridge could not follow the settings (%r)" % e)
+
+
 def quit_soon(web, app):
     """The exit screen (S2-S4): once the page has its answer, a task that
     runs is cancelled, a-Shell's bar comes back and its terminal comes in
@@ -540,7 +602,7 @@ def _reuse(app, r):
 
 def _options(r):
     return install.Options(r.get("remove_extensions") is True, r.get("increased_memory") is True, _s(r, "icon"),
-                           main_profile=r.get("main_profile") is True, keep_id=r.get("keep_id") is True)
+                           main_profile=r.get("main_profile") is True, keep_id=r.get("keep_id") is True, rename=_s(r, "rename"))
 
 
 # The actions the log has no use for: those that read, poll or follow the page, and those that start a task, whose
@@ -550,7 +612,7 @@ QUIET = frozenset((
     "ipa_info", "check_self_update", "check_updates", "lc_apps", "certificates", "kept_certificates", "switch_files",
     "catalog_refresh", "copy", "dismiss", "wait_check", "link_done", "open_link", "open_shortcuts", "clashmi_profile",
     "pair", "login", "sources_import", "install", "install_local", "ipa_fetch", "lc_install", "lc_install_local",
-    "sign_again", "refresh", "refresh_all", "delete", "jit", "update_app", "update_all", "update", "place_pairing",
+    "sign_again", "refresh", "refresh_all", "delete", "jit", "add_home", "update_app", "update_all", "update", "place_pairing",
     "revoke_certificate", "export_certificate", "import_certificate", "lc_certificate"))
 BUSY = "BariStore is busy with another task: try again once it ends."
 
@@ -575,7 +637,7 @@ def action(app, r, web):
     from .app import TaskError
     name = _s(r, "action")
     ok = lambda message="": {"ok": True, "message": message}
-    if name not in QUIET:
+    if name not in QUIET and name != "modules":
         log("page: %s" % name)
 
     def started(title, job, retry=True, renew=True):
@@ -585,6 +647,16 @@ def action(app, r, web):
         return ok("started")
 
     try:
+        if name == "modules":
+            from . import modules
+            op = r.get("op")
+            if op == "handoff":
+                return started("Sending", lambda a: modules.destination(a, r), retry=False, renew=False)
+            if op == "transfer":
+                return started("Sending", lambda a: modules.transfer(a, r), retry=False, renew=False)
+            if app.busy() and op in ("commit", "remove", "setting", "preference", "disconnect", "master", "toggle", "update_all"):
+                return {"ok": False, "message": BUSY}
+            return {"ok": True, **app.modules.request(app, r)}
         if name == "check":
             from .pairing import flow
             if flow.load_record() is None:
@@ -667,13 +739,21 @@ def action(app, r, web):
             urls = r.get("urls")
             urls = [u for u in urls if isinstance(u, str)] if isinstance(urls, list) else []
             return started("Adding sources", lambda a: a.import_sources(urls), retry=False, renew=False)
+        if name in ("install", "install_local"):
+            chosen = _options(r)
+            extra = {"review": r} if r.get("processors") else {}
+            if _s(r, "signer") not in ("", "apple") and chosen.increased_memory:
+                from . import enterprise
+                ent = enterprise.load(_s(r, "signer"))
+                if not ent or ent.entitlements.get(install.INCREASED_MEMORY) is not True:
+                    raise ValueError("This profile does not allow Increased Memory Limit.")
         if name == "install":
-            key, index, reuse, opts, signer = _s(r, "key"), _int(r, "version"), _reuse(app, r), _options(r), \
+            key, index, reuse, opts, signer = _s(r, "key"), _int(r, "version"), _reuse(app, r), chosen, \
                 _s(r, "signer")
-            return started("Installing %s" % _s(r, "name"), lambda a: a.install_version(key, index, opts, reuse, signer))
+            return started("Installing %s" % _s(r, "name"), lambda a: a.install_version(key, index, opts, reuse, signer, _s(r, "offer"), **extra))
         if name == "install_local":
-            path, reuse, opts, signer, url = _s(r, "path"), _reuse(app, r), _options(r), _s(r, "signer"), _s(r, "url")
-            return started("Installing %s" % _s(r, "name"), lambda a: a.install_local(path, opts, reuse, signer, url))
+            path, reuse, opts, signer, url = _s(r, "path"), _reuse(app, r), chosen, _s(r, "signer"), _s(r, "url")
+            return started("Installing %s" % _s(r, "name"), lambda a: a.install_local(path, opts, reuse, signer, url, **extra))
         if name == "ipa_fetch":
             try:
                 url = links.url(_s(r, "url"))
@@ -682,7 +762,7 @@ def action(app, r, web):
             return started("Downloading the IPA", lambda a: a.fetch_ipa(url), renew=False)
         if name == "lc_install":
             key, index = _s(r, "key"), _int(r, "version")
-            return started("%s to LiveContainer" % _s(r, "name"), lambda a: a.lc_install(key, index))
+            return started("%s to LiveContainer" % _s(r, "name"), lambda a: a.lc_install(key, index, _s(r, "offer")))
         if name == "lc_install_local":
             path = _s(r, "path")
             return started("%s to LiveContainer" % _s(r, "name"), lambda a: a.lc_install_local(path))
@@ -698,13 +778,18 @@ def action(app, r, web):
         if name == "sign_again":
             bid = _s(r, "bundle_id")
             return started("Signing %s again" % _s(r, "name"), lambda a: a.sign_again(bid))
+        if name == "save_records":
+            return started("Saving", lambda a: a.save_records(), renew=False)
+        if name == "clear_offline":
+            return ok(app.clear_offline())
         if name == "clear_cache":
             return ok(app.clear_cache())
         if name == "clear_ipas":
             return ok(app.clear_ipas())
         if name == "cache_size":
             cache, ipas = app.cache_sizes()
-            return {"ok": True, "cache": cache, "ipas": ipas}
+            from .app import dir_size
+            return {"ok": True, "cache": cache, "ipas": ipas, "offline": dir_size(state.path("sources"))}
         if name == "refresh":
             bid = _s(r, "bundle_id")
             return started("Refreshing %s" % _s(r, "name"), lambda a: a.refresh_app(bid))
@@ -718,14 +803,32 @@ def action(app, r, web):
             if r.get("lc") is True:
                 return started("JIT for %s" % _s(r, "name"), lambda a: a.enable_jit_lc(bid, script))
             return started("JIT for %s" % _s(r, "name"), lambda a: a.enable_jit(bid, script))
+        if name == "add_home":
+            # BariStore's own icon or an app's, as a profile Safari installs (home.py): the page names the app, the
+            # store checks it and makes everything itself.
+            try:
+                target = app.home_target(_s(r, "app"))
+            except TaskError as e:
+                return {"ok": False, "message": str(e)}
+            return started("Adding %s to the Home Screen" % target.label,
+                           lambda a: a.add_home(target, web.bridge.keep_running))
         if name == "lc_apps":
             try:
                 app.load_lc_apps()
             except Exception as e:
                 return {"ok": False, "message": str(e)}
             return ok()
-        if name == "lc_open":
-            if app.open_app("livecontainer://livecontainer-launch?bundle-name=" + install.percent_encode(_s(r, "folder"))):
+        if name in ("lc_link_add", "lc_link_remove", "lc_link_open", "lc_open"):
+            from . import lcapps
+            if name == "lc_link_add":
+                lcapps.add_bookmark(_s(r, "url"), _s(r, "label"))
+                return ok()
+            if name == "lc_link_remove":
+                lcapps.remove_bookmark(_s(r, "id"))
+                return ok()
+            url = (lcapps.bookmark_url(_s(r, "id")) if name == "lc_link_open" else
+                   "livecontainer://livecontainer-launch?bundle-name=" + urllib.parse.quote(_s(r, "folder"), safe=""))
+            if app.open_app(url):
                 return ok("opened")
             return {"ok": False, "message": "LiveContainer did not open. Is it installed and trusted (Settings › General › "
                                             "VPN & Device Management)?"}
@@ -752,7 +855,7 @@ def action(app, r, web):
             app.check_updates()
             return ok()
         if name == "ipa_info":
-            return {"ok": True, "info": app.ipa_info(_s(r, "key"), _int(r, "version"))}
+            return {"ok": True, "info": app.ipa_info(_s(r, "key"), _int(r, "version"), _s(r, "offer"))}
         if name == "set_channel":
             return ok(app.set_channel(_s(r, "bundle_id"), _s(r, "channel")))
         if name == "anisette":
@@ -764,9 +867,9 @@ def action(app, r, web):
             return ok("removed")
         if name == "update_app":
             bid = _s(r, "bundle_id")
-            return started("Updating %s" % _s(r, "name"), lambda a: a.update_app(bid))
+            return started("Updating %s" % _s(r, "name"), lambda a: a.update_app(bid, _s(r, "offer")))
         if name == "update_all":
-            return started("Updating apps", lambda a: a.update_all())
+            return started("Updating apps", lambda a: a.update_all(r.get("offers") or {}))
         if name == "update":
             return started("Updating BariStore", lambda a: a.update())
         if name == "place_pairing":
@@ -799,12 +902,28 @@ def action(app, r, web):
         if name == "lc_certificate":
             return started("Certificate for LiveContainer", lambda a: a.lc_certificate())
         if name == "settings":
-            state.save_settings(r.get("settings") if isinstance(r.get("settings"), dict) else {})
+            patch = r.get("settings") if isinstance(r.get("settings"), dict) else {}
+            state.save_settings(patch)
+            if "theme" in patch:
+                # BariStore's own view follows, from a thread of its own: the page has its answer first.
+                threading.Thread(target=bridge_follows, args=(web,), daemon=True, name="bridge-setting").start()
             return ok("saved")
-        if name == "report":
+        if name in ("report_preview", "report"):
             photos = r.get("photos") if type(r.get("photos")) is int and 0 <= r["photos"] <= PHOTOS else 0
-            opened, message, copied = app.report("bug" if _s(r, "kind") == "bug" else "idea", _s(r, "title"),
-                                                 _s(r, "text"), r.get("logs") is True, photos)
+            args = ("bug" if _s(r, "kind") == "bug" else "idea", _s(r, "title"), _s(r, "text"), r.get("logs") is True, photos)
+            if name == "report_preview":
+                prepared = doctor.issue(app, *args, preview=True)
+                token = os.urandom(16).hex()
+                app.report_draft = (token, args, prepared)
+                return {"ok": True, "preview": prepared[1], "token": token}
+            prepared = None
+            if "token" in r:
+                draft = getattr(app, "report_draft", None)
+                if not draft or draft[:2] != (_s(r, "token"), args):
+                    return {"ok": False, "message": "Try again"}
+                prepared = draft[2]
+                app.report_draft = None
+            opened, message, copied = app.report(*args, prepared=prepared)
             return {"ok": True, "opened": opened, "message": message, "copied": copied}
         if name == "log":
             return ok(doctor.report(app, False))
@@ -836,10 +955,18 @@ def action(app, r, web):
             return ok()
         if name == "window_shows":
             # A `baristore` run in another window: does that window show the page already (M8)?
-            return ok("yes" if web.bridge.window_shows(_s(r, "window"), web.url()) else "")
+            # With an own view, never a-Shell's browser: another window's (an iPad's) is brought in front and
+            # this one closed.
+            window, own = _s(r, "window"), web.bridge.own
+            if own is None:
+                return ok("yes" if web.bridge.window_shows(window, web.url()) else "")
+            if window and not web.bridge.own_shows(window):
+                threading.Timer(0.6, web.bridge.to_window, args=(own.window, window)).start()
+                return ok("other")
+            return ok("own")
         if name == "bridge_bar":
             # The page's size changed: SwiftUI may have shown the navigator bar again.
-            return ok("hidden" if web.bridge.hide_bar() else "")
+            return ok("hidden" if web.bridge.hide_nav() else "")
         if name == "history":
             # The page came anew: a-Shell's history entries before it go (its swipe at the edge of the first, the
             # exit screen's, then goes to the terminal).

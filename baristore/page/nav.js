@@ -62,6 +62,12 @@ function syncLayers() {
 /** A layer shown, scrolled where it was kept (a hidden box takes no scroll: restoreScroll). */
 function showLayer(el) {
   el.hidden = false;
+  // A layer first drawn while hidden had no width to measure.
+  if (el.needsFit) {
+    el.needsFit = false;
+    fitText(el);
+    fitBar(el);
+  }
   const y = el.page.restoreY;
   if (y) { delete el.page.restoreY; el.firstChild.scrollTop = y; }
 }
@@ -78,8 +84,14 @@ function draw(p, i = stack().length - 1) {
     barHtml = "";
     const html = view ? view(p) : "";
     const pc = el.querySelector(".pc"), bar = el.querySelector(".pbar");
-    if (drawn.get(pc) !== html) { morph(pc, html); fitText(el); }
-    if (drawn.get(bar) !== barHtml) { morph(bar, barHtml); fitBar(el); }
+    const contentChanged = drawn.get(pc) !== html, barChanged = drawn.get(bar) !== barHtml;
+    if (contentChanged) morph(pc, html);
+    if (barChanged) morph(bar, barHtml);
+    if (el.hidden) el.needsFit = true;
+    else {
+      if (contentChanged) fitText(el);
+      if (barChanged) fitBar(el);
+    }
     el.classList.toggle("deep", i > 0);
     el.stale = false;
     lineNav(el);
@@ -98,6 +110,33 @@ function drawUnder() {
 }
 
 // ---------------------------------------------------------------- opening and closing pages
+// One short animation per interaction, never per row or per state poll.
+// Keep the final layout interactive throughout. A second tap supersedes the first.
+let sectionMotion;
+function revealSection(el, opening = true) {
+  sectionMotion?.cancel();
+  sectionMotion = null;
+  if (!el?.isConnected || calm.matches || document.hidden || slide || !el.animate) return;
+  const animation = el.animate([
+    { opacity: opening ? .55 : .8, transform: `translateY(${opening ? -5 : 3}px)` },
+    { opacity: 1, transform: "translateY(0)" }
+  ], { duration: opening ? 165 : 120, easing: "cubic-bezier(.2,.75,.25,1)" });
+  sectionMotion = animation;
+  animation.onfinish = animation.oncancel = () => { if (sectionMotion === animation) sectionMotion = null; };
+}
+function toggleSection(button, field) {
+  const p = cur(), group = button.closest(".card") || $(".install-options");
+  p[field] = !p[field];
+  render();
+  revealSection(group?.querySelector(":scope > .open, :scope > .version-list") || group, p[field]);
+}
+function expandText(button, field) {
+  const block = button.closest(".desc");
+  cur()[field] = true;
+  render();
+  revealSection(block);
+}
+
 /** Opens a page over the current one (`p.kind` and what it shows): it slides in over the page it came from. */
 function push(p) {
   finishSlide();
@@ -256,7 +295,7 @@ function endSlide() {
   tabs.style.opacity = tabs.style.transform = "";
   if (d.kind === "close" || d.kind === "exit") for (const h of document.querySelectorAll("#exit .half")) h.style.transform = "";
   document.body.classList.remove("sliding", "tabslide");
-  d.then(d.to !== 0, d);
+  d.then(d.to !== 0);
   if (d.kind === "push" || d.kind === "back") syncLayers();
   pumpPics();
   if (lateRender && !slide) { lateRender = false; render(); }
@@ -275,7 +314,7 @@ function endSlide() {
  *  (without the bridge, WebKit's swipe at a tab's home brings the exit screen: the history, below). Nothing moves while an alert, a menu, a question, a task's square,
  *  pairing or the screenshots are open (owner, S10): they close with their buttons. */
 const OWN_SWIPE = "#tabs, .swipe.open, input[type=range]";
-const SCROLLERS = ".carousel, .shelf, .shots, .chiprow, .sctabs, .sccards";
+const SCROLLERS = ".carousel, .shelf, .shots, .chiprow";
 const EDGE = 24, TELL = 16;
 let touch = null, swallow = false;
 function blocked() {
@@ -289,8 +328,9 @@ document.addEventListener("touchstart", (e) => {
   const t = e.touches[0], from = sign() > 0 ? t.clientX : innerWidth - t.clientX;
   const edge = from < EDGE || innerWidth - from < EDGE;
   if (edge && !S.bridge?.edges) return;
-  // The exit screen's physical left edge is a-Shell's own pan to the terminal; its right edge is the page's.
-  if (exitOpen && t.clientX < EDGE) return;
+  // The exit screen's physical left edge is a-Shell's own pan to the terminal, except in BariStore's own view; its
+  // right edge is the page's.
+  if (exitOpen && t.clientX < EDGE && !S.bridge?.own) return;
   const el = e.target.nodeType === 1 ? e.target : e.target.parentElement;
   if (!edge && (el?.closest(OWN_SWIPE) || (typable(el) && el === document.activeElement))) return;
   touch = { x0: t.clientX, y0: t.clientY, back: from < EDGE, mode: "", caught: null, samples: [], start: 0, scroller: edge ? null : el?.closest(SCROLLERS) };
@@ -388,26 +428,31 @@ document.addEventListener("click", (e) => { if (swallow) { e.stopPropagation(); 
 /** Behind the store at a tab's home (owner after alpha.1): "Are you sure…?", with no buttons. It comes from a swipe
  *  at the back side's edge (the page's own with the bridge; WebKit's without it) or Options › Quit BariStore. Its
  *  left edge has a red half-circle, Quit, its arrow pointing in; the right one a green one, Go back. A swipe toward
- *  the back side, from the edge (a-Shell's own: the exit screen is the page's first entry) or anywhere, or a tap on
+ *  the back side, from the edge (a-Shell's own: the exit screen is the page's first entry; in BariStore's own view
+ *  the page's) or anywhere, or a tap on
  *  Quit: BariStore quits and a-Shell's terminal comes back. The other way, or Go back: the store. A task that runs is cancelled by it, and
  *  it says so. */
 let exitOpen = false, closed = false;
 function drawExit() {
   const task = S?.task && !S.task.done ? S.task : null;
-  morph($("#exit"), `<div class="half quit" onclick="quitFromExit()">${ic("right")}<b>${t("Quit")}</b></div>
+  $("#exit").inert = !exitOpen;
+  morph($("#exit"), `<button class="half quit" onclick="quitFromExit()">${ic("right")}<b>${t("Quit")}</b></button>
     <div class="exitbox"><img src="logo.png" alt="" width="64" height="64">
       <h2>${t("Are you sure you want to quit BariStore?")}</h2>${task ? `<p class="warn b">${t("The task will be cancelled.")}</p>` : ""}</div>
-    <div class="half stay" onclick="backFromExit()">${ic("left")}<b>${t("Go back")}</b></div>`);
+    <button class="half stay" onclick="backFromExit()">${ic("left")}<b>${t("Go back")}</b></button>`);
   morph($("#closing"), `<div class="exitbox"><span class="glyph">${ic("terminal")}</span></div>`);
 }
 function showExit() {
   exitOpen = true;
+  $("#exit").inert = false;
   document.body.classList.add("exiting");
   saveNav();
   renderOverlay();
+  $("#exit .stay")?.focus({ preventScroll: true });
 }
 function hideExit() {
   exitOpen = false;
+  $("#exit").inert = true;
   document.body.classList.remove("exiting");
   saveNav();
   render();
@@ -430,12 +475,10 @@ function slideToStore() {
  *  terminal comes back (`bridge.py`). Without it, the exit screen's entry: a-Shell's own swipe at the edge leaves
  *  it for the terminal. */
 async function quitStore() {
-  closed = true;
   const alone = !S?.bridge?.on;
   stopPip();
-  // Opened again later, BariStore starts at Featured.
-  try { for (const k of ["nav", "last", "boot"]) sessionStorage.removeItem(k); } catch (e) {}
-  try { await act("quit"); } catch (e) {}
+  dropKept();          // opened again later, BariStore starts at Featured
+  await act("quit");
   S = null;
   document.body.classList.add("bare", "closed");
   $("#ovl").innerHTML = "";
@@ -534,8 +577,8 @@ addEventListener("popstate", async (e) => {
 /** The pages open are kept for the session: a-Shell loads the page again as it comes back in front, and the user
  *  is where they were, scrolled as they were. Only what names a page is kept (an IPA added, a report written, a
  *  typed password are not). */
-const KEPT = { app: ["key", "v", "from"], category: ["cat"], search: ["q"], sources: ["q"], source: ["url"],
-  srcimport: ["text", "sent", "invalid", "already"], addipa: ["url"], local: ["ipa"], enterprises: [], enterprise: ["p12", "p12Name", "profile", "profileName"], certificate: ["serial"],
+const KEPT = { app: ["key", "v", "offer"], category: ["cat", "filter"], search: ["q", "filter"], sources: ["q"], source: ["url"],
+  srcimport: ["text", "sent", "invalid", "already"], addipa: ["url"], local: ["ipa"], enterprises: [], enterprise: [], certificate: ["serial"],
   updates: [], appids: [], news: [], story: ["id", "src"], newssources: [],
   installed: ["id"], account: [], pairing: [], install: [], appearance: [], language: [], shortcuts: [], help: [], storage: [],
   about: [], certs: [], anisette: [], log: [], home: [], lcapps: [], lcapp: ["id"], scripts: [], loopback: [], donate: [] };
@@ -545,8 +588,6 @@ function saveNav() {
     ...Object.fromEntries(["kind", ...KEPT[p.kind]].map((k) => [k, p[k]])), y: Math.round(p.y || p.restoreY || 0) }));
   try { sessionStorage.setItem("nav", JSON.stringify({ tab, exit: exitOpen, stacks: { [tab]: keep(stacks[tab]) } })); } catch (e) {}
 }
-addEventListener("pagehide", saveNav);
-document.addEventListener("visibilitychange", () => { if (document.hidden) saveNav(); });
 /** After a-Shell's reload: the tab, its pages and where each was scrolled; a page opened anew starts at Featured. */
 function restoreNav() {
   try {
@@ -596,6 +637,11 @@ function fitBar(el) {
   if (!mid) return;
   const w = nav.clientWidth;
   if (!w) return;
+  const back = nav.querySelector(".back span");
+  if (back) {
+    back.hidden = false;
+    back.hidden = back.scrollWidth > back.clientWidth + 1;
+  }
   let side = 0;
   for (const b of nav.querySelectorAll(":scope > .back, :scope > .end"))
     side = Math.max(side, Math.min(b.offsetLeft + b.offsetWidth, w - b.offsetLeft));
@@ -605,7 +651,7 @@ function fitBar(el) {
 function pageTitle(p) {
   if (p.kind === "home") return needsSetup() ? "BariStore" : tabName(tab);
   if (p.kind === "setup") return "BariStore";
-  if (p.kind === "app") return C.apps.find((a) => a.key === p.key)?.name || t("Back");
+  if (p.kind === "app") return appOf(p.key)?.name || t("Back");
   if (p.kind === "category") return categoryName(p.cat);
   if (p.kind === "source") return C.sources.find((x) => x.url === p.url)?.name || t("Sources");
   if (p.kind === "installed") return (S.installed || []).find((x) => x.bundle_id === p.id)?.name || t("Back");
@@ -614,11 +660,13 @@ function pageTitle(p) {
   return TITLES[p.kind]?.(p) || t("Back");
 }
 const TITLES = {
+  modules: () => t("Modules"), module: () => t("Module settings"), repositories: () => t("Module repositories"),
+  catalogue: p => p.url?t("Module repositories"):t("Community Modules"), modulesource: () => t("Module sources"),
   search: () => t("Search"), sources: () => t("Sources"), srcimport: () => t("Import sources"), updates: () => t("Updates"), appids: () => t("App IDs"), local: () => t("Add IPA"), addipa: () => t("Add IPA"), news: () => t("News"),
   account: () => t("Apple ID"), pairing: () => t("Pairing"), install: () => t("Install options"), appearance: () => t("Appearance"),
   language: () => t("Language"), shortcuts: () => t("Shortcuts"), help: () => t("Help"), storage: () => t("Storage"), about: () => t("About"),
-  newssources: () => t("News sources"), lcapps: () => t("In LiveContainer"), scripts: () => t("JIT scripts"), enterprises: () => t("Certificates"), certs: () => t("Certificates"), anisette: () => t("Anisette server"), log: () => t("Log"), reuse: () => t("Reuse an App ID"),
-  enterprise: () => t("Add a certificate"), certificate: (p) => S.setup.enterprise.find((c) => c.serial === p.serial)?.team_name || t("Certificates"), p12: () => t("Import a certificate"), switchin: () => t("Switching to {0}", APP),
+  newssources: () => t("News sources"), lcapps: () => t("In LiveContainer"), scripts: () => t("JIT scripts"), enterprises: () => t("Added certificates"), certs: () => t("Apple certificates"), anisette: () => t("Anisette server"), log: () => t("Log"), reuse: () => t("Reuse an App ID"),
+  enterprise: () => t("Add a certificate"), certificate: (p) => S.setup.enterprise.find((c) => c.serial === p.serial)?.team_name || t("Certificates"), switchin: () => t("Switching to {0}", APP),
   report: (p) => p.type === "bug" ? t("Report a problem") : t("Request or suggestion"),
   loopback: () => t("Loopback VPN"), donate: () => t("Support BariStore"),
 };
@@ -636,10 +684,10 @@ const TAB_ICONS = { featured: "star", apps: "grid" };
 const tabIcon = (k) => TAB_ICONS[k] ? ic(TAB_ICONS[k]) : '<img class="tabimg" src="logo.png" alt="" width="25" height="25">';
 const tabName = (k) => ({ featured: t("Featured"), apps: t("My Apps"), options: t("Options") })[k];
 let booted = false, chromeMade = false, selfChecked = false;
-/** Draws the page open (setup's, or the tab's top page), then the tab bar and what floats over it. A tab's home
- *  comes in rising a little as it fades in (`motion` "tab"); a page slides (above). */
 /** A row dragged or swiped (Sources) is not drawn again under the finger: once let go, the page is. */
 let heldRender = false, lateRender = false;
+/** Draws the page open (setup's, or the tab's top page), then the tab bar and what floats over it. A tab's home
+ *  comes in rising a little as it fades in (`motion` "tab"); a page slides (above). */
 function render() {
   if (!S || !booted || closed) return;
   // Not while a page slides (a finger moving it, or its animation): an app's page asked BariStore for its App IDs and
@@ -661,11 +709,11 @@ function render() {
   }
   motion = "";
   document.body.classList.toggle("deep", !setup && stack().length > 1);
-  if (top.querySelector(".sccards")) scShow(cur().card || "home");
   makeChrome();
   renderOverlay();
   loadAppIds();
   checkTyping();
+  watchExpiry();
   checkLink();
   checkAdded();
 }
@@ -685,6 +733,7 @@ function makeChrome() {
   }
   const n = updatesCount();
   const mark = (b, cls) => {
+    if (b.dataset.t === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
     const want = b.dataset.t === "apps" && n ? String(n) : null;
     let m = b.querySelector("." + cls);
     if (want === null) { m?.remove(); return; }
@@ -697,10 +746,22 @@ function makeChrome() {
 }
 /** A tab's title, smaller until it fits on its line beside the buttons. */
 function fitText(el) {
-  const h = el.querySelector(".large h1");
-  if (h && h.clientWidth) {
+  const labels = el.querySelectorAll(".large h1, h1.ptitle, .thin .grow.t, .shortcut .addhome span, .duo .btn span, .dhead .dl span");
+  for (const h of labels) {
+    if (!h.clientWidth) continue;
+    const title = h.tagName === "H1";
     h.style.fontSize = "";
-    for (let px = 31; px >= 20 && h.scrollWidth > h.clientWidth; px--) h.style.fontSize = px + "px";
+    h.style.whiteSpace = "nowrap";
+    if (h.scrollWidth > h.clientWidth) {
+      const css = getComputedStyle(h);
+      const padding = parseFloat(css.paddingLeft) + parseFloat(css.paddingRight);
+      const ratio = (h.clientWidth - padding) / (h.scrollWidth - padding);
+      h.style.fontSize = Math.max(title ? 20 : 14, Math.floor(parseFloat(css.fontSize) * ratio)) + "px";
+    }
+    if (h.scrollWidth > h.clientWidth + 1) {
+      if (h.closest(".large")) h.style.fontSize = "18px";
+      else h.style.whiteSpace = "normal";
+    }
   }
   // Install to LiveContainer whole on one line, in every language and on every screen (owner, 1.4.0).
   const l = el.querySelector("#dhead .lclink .ell");
@@ -727,6 +788,7 @@ addEventListener("resize", () => {
   placeLens();
   if (!S || !booted) return;
   const el = topLayer();
+  for (const layer of views().children) if (layer.hidden) layer.needsFit = true;
   fitText(el); fitBar(el);
   checkTyping();
   bridgeAgain();
@@ -802,11 +864,49 @@ function switchTab(next, slid) {
 /** While a field has the keyboard, the floating tab bar is not drawn (it rode on top of the keyboard). Told from
  *  the field that has the focus as it is, at each change: a field taken out of the page with the focus says
  *  nothing (the tab bar stayed away after setup, E1, M3). */
+const ROOM = 24;
+let seenH = innerHeight, keyboardH = 0, roomed = null;
 const typable = (el) => !!el?.matches?.("input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=range]), textarea");
 function checkTyping() {
-  const a = document.activeElement;
-  document.body.classList.toggle("typing", typable(a) && a.isConnected);
+  const a = document.activeElement, typing = typable(a) && a.isConnected;
+  document.body.classList.toggle("typing", typing);
+  if (!typing) unroom();       // the room a field near the bottom was given (below), gone with its focus
 }
 document.addEventListener("focusin", checkTyping);
 document.addEventListener("focusout", () => setTimeout(checkTyping, 0));
 visualViewport?.addEventListener("resize", checkTyping);
+// The web view gets smaller over the keyboard: the field typed in stays in sight (the page's own boxes scroll, not the document).
+addEventListener("resize", () => requestAnimationFrame(() => {
+  const a = document.activeElement;
+  if (typable(a)) {
+    if (innerHeight < seenH) keyboardH = seenH - innerHeight;
+    a.scrollIntoView({ block: "nearest" });
+  } else seenH = innerHeight;
+}));
+/** A field near the bottom of a page (Install options' custom bundle ID, `#customid`): at focus the web view is still as
+ *  tall as before the keyboard, so the field lies where the keyboard will be and WebKit reveals it by panning the whole
+ *  document, a pan that stays once the view has shrunk. So before the keyboard comes, the field's page is scrolled the
+ *  least that puts the field's bottom ROOM px above the keyboard's top (the height seen last, else 45 % of the view), and
+ *  its content given the room it lacks while the field has the focus: WebKit has nothing to reveal. */
+function unroom() {
+  if (!roomed) return;
+  roomed.pc.style.paddingBottom = roomed.inline;
+  roomed = null;
+}
+document.addEventListener("focusin", (e) => {
+  unroom();         // a field before it, focus moved on with the keyboard up: its room is measured anew
+  const field = e.target;
+  const sc = typable(field) && !field.closest(".ov") ? field.closest(".pg > .sc") : null;
+  if (!sc) return;
+  const view = Math.max(seenH, innerHeight);
+  const lacks = field.getBoundingClientRect().bottom + ROOM - (innerHeight - (innerHeight < seenH ? 0 : keyboardH || view * .45));
+  if (lacks <= 0) return;
+  const pc = sc.firstElementChild;
+  if (!pc) return;
+  const to = sc.scrollTop + lacks, more = to + sc.clientHeight - (pc.offsetTop + pc.offsetHeight);
+  if (more > 0.5) {
+    roomed = { pc, inline: pc.style.paddingBottom };
+    pc.style.paddingBottom = `calc(${getComputedStyle(pc).paddingBottom} + ${Math.ceil(more)}px)`;
+  }
+  sc.scrollTop = to;
+});

@@ -179,7 +179,12 @@ let alertBox = null, menu = null, viewer = null, adding = null;
 function ask(a) { alertBox = a; renderOverlay(); }
 /** An alert with one button (it only tells). */
 function inform(a) { alertBox = { ok: "OK", ...a, only: true }; renderOverlay(); }
-function closeAlert() { alertBox = null; renderOverlay(); }
+function closeAlert() {
+  alertBox = null;
+  renderOverlay();
+  // Wait for the closing button's action before opening any queued link.
+  setTimeout(checkLink, 0);
+}
 /** Cancel: the alert's own `cancel` too (a link's question lets its link go). */
 function cancelAlert() {
   const a = alertBox;
@@ -207,16 +212,30 @@ function alertHtml(a) {
       ${a.picks ? "" : `<button class="main ${a.danger ? "bad" : ""}" onclick="confirmed()">${esc(tr(a.ok))}</button>`}
       ${a.other ? `<button onclick="confirmed(true)">${esc(a.other.label)}</button>` : ""}${col ? cancel : ""}</div></div>`;
 }
+/** The question whose other ways to get the code are shown in place of the code's boxes (a new question opens on its boxes). */
+let waysOf = null;
+function showWays(id) {
+  document.activeElement?.blur();        // a redraw leaves a field with the keyboard alone
+  waysOf = id;
+  renderOverlay();
+}
+function hideWays() {
+  waysOf = null;
+  renderOverlay();
+  setTimeout(() => $("#answer")?.focus(), 60);
+}
 /** BariStore's question: a code (two-factor), a password, a line of text, or a choice. */
 function questionHtml(q) {
-  const code = q.kind === "code";
+  const code = q.kind === "code", ways = code && waysOf === q.id && !!q.options?.length;
+  const way = (o) => { const [v, l] = o.split("\t"); return `<button data-v="${esc(v)}" onclick="answer(${q.id}, this.dataset.v)">${esc(tr(l || v))}</button>`; };
   const buttons = q.kind === "choice"
     ? q.options.map((o) => `<button class="${o === "Cancel" || o === "Try again" ? "" : "main"}" data-v="${esc(o)}" onclick="answer(${q.id}, this.dataset.v)">${esc(tr(o))}</button>`).join("")
+    : ways ? `${q.options.map(way).join("")}<button class="main" onclick="hideWays()">${t("Back")}</button>`
     : `<button class="main" onclick="answer(${q.id}, $('#answer').value)">${t("Continue")}</button>
-       ${code ? (q.options || []).map((o) => { const [v, l] = o.split("\t"); return `<button data-v="${esc(v)}" onclick="answer(${q.id}, this.dataset.v)">${esc(tr(l || v))}</button>`; }).join("") : ""}
+       ${code && q.options?.length ? `<button onclick="showWays(${q.id})">${t("Didn't get a verification code?")}</button>` : ""}
        <button onclick="answer(${q.id}, null)">${t("Cancel")}</button>`;
   return `<div class="alert wide"><div class="tx"><h3 dir="auto">${esc(tr(q.title))}</h3><p>${esc(tr(q.message))}</p>
-    ${q.kind === "choice" ? "" : code ? otpHtml(q) : q.kind === "password"
+    ${q.kind === "choice" || ways ? "" : code ? otpHtml(q) : q.kind === "password"
       ? `<input class="field" id="answer" type="password" autocomplete="current-password" maxlength="200" aria-label="${t("Password")}">`
       : `<input class="field" id="answer" maxlength="200">`}
 </div>
@@ -256,12 +275,18 @@ function taskRing(task, px, inner) {
     <circle class="vl" cx="${px / 2}" cy="${px / 2}" r="${r}" stroke-width="3.5" stroke="var(--acc)" stroke-dasharray="${c.toFixed(1)}"
       stroke-dashoffset="${(c * (known ? 1 - pct / 100 : .72)).toFixed(1)}"/></svg>${inner}</div>`;
 }
+function elapsedTime(start) {
+  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+  return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
 /** The task, in a square in the middle: the app's icon in a ring that turns (or fills), or the ring alone for a
  *  task about no app (owner, 1.4.0-alpha.1: a picture for signing in said nothing), and what BariStore does now
  *  (its percent is in it: it showed twice). Done: a tick or a cross, its title as it ended, what it said, what comes
  *  next. */
 function hudHtml(task) {
   const app = taskApp(task);
+  const measured = task.progress != null && !/%$/.test(task.step || "");
+  const percent = measured ? new Intl.NumberFormat(locale(), { style: "percent" }).format(task.progress / 100) : "";
   const offerPip = pipKind() && !inPip() && (!pipWanted || pipSeen || Date.now() - pipSince > 4000);
   if (task.done) {
     const share = task.next?.share;
@@ -274,7 +299,8 @@ function hudHtml(task) {
         <button class="btn ${task.error && task.retry || task.next ? "sec" : ""}" onclick="act('dismiss')">${task.error ? t("Close") : t("Done")}</button></div></div>`;
   }
   return `<div class="hud">${app ? taskRing(task, 96, iconHtml(app, "i64")) : taskRing(task, 56, "")}<b dir="auto">${esc(tr(task.title))}</b>
-    <div class="msg${task.wait ? " pulse" : ""}">${esc(tr(task.step || "Working…"))}</div>
+    <div role="status" class="msg${task.wait ? " pulse" : ""}">${esc(tr(task.step || "Working…"))}</div>
+    ${task.started_ms && !task.wait ? `<div class="elapsed">${percent ? `<bdi>${percent}</bdi> · ` : ""}<span dir="ltr" role="timer" aria-live="off">${elapsedTime(task.started_ms)}</span></div>` : ""}
     ${task.note ? `<div class="msg">${esc(tr(task.note))}</div>` : ""}
     ${task.wait ? `<div class="acts"><button class="btn" onclick="act('wait_check')">${t("Check")}</button></div>` : ""}
     ${offerPip ? `<div class="acts"><button class="btn sec" onclick="startPip(pipKind())">${t("Show Picture in Picture")}</button>
@@ -301,9 +327,9 @@ function settingsDrawing() {
   return `<div class="illu"><div class="scr">
       <div class="top2">${ic("left")}<span>${t("Back")}</span><b>${t("Developer Mode")}</b></div>
       <div class="grp"><div class="r">${t("Developer Mode")}<span class="msw"></span></div></div>
-      <div class="grp"><div class="r"><span class="hl">${t("Pair with BariStore")}</span></div></div>
-      <div class="cap">${t("Enter the code BariStore shows.")}</div><span class="tap"></span></div>
-    <div class="path"><span>${t("Settings")}</span>›<span>${t("Privacy & Security")}</span>›<span>${t("Developer Mode")}</span></div></div>`;
+      <div class="grp"><div class="r"><span class="hl">${t("Pair with BariStore")}</span><span class="tap"></span></div></div>
+      <div class="cap">${t("Enter the code BariStore shows.")}</div></div>
+    </div>`;
 }
 /** An IPA on its way into BariStore: picked (Files copies it out first), then sent. */
 function addingHtml(a) {
@@ -332,7 +358,7 @@ function viewerHtml(v) {
 function openViewer(i) {
   const p = cur(), a = C.apps.find((x) => x.key === p.key);
   if (!a) return;
-  viewer = { shots: (a.screenshots || []).map((u) => shotUrl(u, 1100)), at: i };
+  viewer = { shots: appShots(a) };
   renderOverlay();
   const strip = $("#strip");
   if (strip) strip.scrollLeft = strip.clientWidth * i * (document.documentElement.dir === "rtl" ? -1 : 1);
@@ -353,12 +379,31 @@ function overlayParts() {
   if (viewer) return { key: "v", cls: "", html: viewerHtml(viewer) };
   return null;
 }
+let previousFocus = null;
+document.addEventListener("keydown", (event) => {
+  const box = exitOpen ? $("#exit") : document.querySelector("#ovl > :not(.out)");
+  if (!box || event.key !== "Tab") return;
+  const items = [...box.querySelectorAll("button, input, select, textarea, [tabindex]")].filter(
+    (el) => !el.disabled && !el.closest("[inert]") && el.tabIndex >= 0 && el.getClientRects().length);
+  const n = items.indexOf(document.activeElement);
+  if (n < 0 || (event.shiftKey ? n === 0 : n === items.length - 1)) {
+    event.preventDefault();
+    (items[event.shiftKey ? items.length - 1 : 0] || box).focus();
+  }
+});
 function renderOverlay() {
   // The exit screen is over all of it (a task's square too: it says the task would be cancelled).
   const box = $("#ovl"), p = exitOpen || closed ? null : overlayParts();
   let el = box.firstElementChild;
   document.body.classList.toggle("locked", !!p && p.cls !== "ctx");
+  const app = document.getElementById("app");
+  if (p && !app.inert) previousFocus = document.activeElement;
+  app.inert = !!p || exitOpen || closed;
   if (!p) {
+    if (el && !el.inert && !exitOpen && !closed) setTimeout(checkLink, 0);
+    if (el) el.inert = true;
+    if (previousFocus?.isConnected && !exitOpen && !closed) previousFocus.focus({ preventScroll: true });
+    previousFocus = null;
     if (el && !el.classList.contains("out")) {
       el.classList.add("out");
       setTimeout(() => { if (el.classList.contains("out")) el.remove(); }, 200);
@@ -373,8 +418,16 @@ function renderOverlay() {
   if (fresh) { el = document.createElement("div"); el.dataset.key = p.key; box.appendChild(el); }
   el.className = p.cls;
   if (drawn.get(el) !== p.html) morph(el, p.html);
+  if (fresh) {
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-label", el.querySelector("h3,b")?.textContent || "BariStore");
+    el.tabIndex = -1;
+    const safe = el.querySelector('button[onclick="cancelAlert()"]');
+    (safe || el).focus({ preventScroll: true });
+  }
   if (fresh && p.key.startsWith("q")) setTimeout(() => $("#answer")?.focus(), 60);
-  if (fresh && p.cls === "ov") el.addEventListener("click", (e) => { if (e.target === el && alertBox && !alertBox.only && p.key.startsWith("a:")) closeAlert(); });
+  if (fresh && p.cls === "ov") el.addEventListener("click", (e) => { if (e.target === el && alertBox && !alertBox.only && p.key.startsWith("a:")) cancelAlert(); });
   if (fresh && p.cls === "ctx") el.addEventListener("click", (e) => { if (e.target === el) closeMenu(); });
 }
 /** The done square's follow-up: share a file (the square stays: it shows the password), or the next action. */
@@ -389,14 +442,17 @@ function nextStep() {
 async function cancelTask() {
   stopPip();
   await act("cancel");
-  poll();
 }
 function retry() {
   const r = S?.task?.retry;
   if (!r) return;
+  if (r.action === "update_all" && r.offers) {
+    const remaining = new Set((S.updates || []).map((u) => u.bundle_id));
+    r.offers = Object.fromEntries(Object.entries(r.offers).filter(([id]) => remaining.has(id)));
+  }
   const kind = PIP_ACTIONS[r.action];
   if (kind) startPip(kind);         // still inside the tap
-  act("dismiss").then(() => act(r.action, r)).then((j) => { if (kind && !j.ok) { stopPip(); toast(j.message, true); } });
+  act("dismiss").then(() => actShown(r.action, r)).then((j) => { if (kind && !j.ok) stopPip(); });
 }
 /** The share sheet for a file from BariStore (Save to Files, AirDrop, another app). Called straight from a tap: iOS
  *  shows the sheet only during one. Without one (a-Shell's web view may give none, and takes no downloads),

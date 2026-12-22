@@ -70,24 +70,6 @@ def lines(text, how=None):
         say(style(how, line) if how else line)
 
 
-# What to set once, before the first start (README and the page say the
-# same in more words).
-CHECKLIST = [
-    "Before you start:",
-    "",
-    "1. Developer Mode: On",
-    "   Settings › Privacy & Security",
-    "2. A loopback VPN: Connect, on Wi-Fi",
-    "3. Local Network: Allow",
-    "   (when a-Shell asks)",
-    "4. Keep a-Shell open while",
-    "   BariStore works. Pairing, JIT",
-    "   and LiveContainer installs",
-    "   keep it running with a",
-    "   Picture in Picture.",
-]
-
-
 def read_line():
     """A line typed in the window, None at the input's end."""
     try:
@@ -95,23 +77,6 @@ def read_line():
     except (OSError, ValueError, KeyboardInterrupt):
         return None
     return line if line else None
-
-
-def first_start():
-    """The checklist, the first time BariStore starts, until Return."""
-    seen = state.path("welcomed")
-    if os.path.exists(seen):
-        return
-    for i, line in enumerate(CHECKLIST):
-        say(style(BOLD + ";" + CYAN, line) if i == 0 else line)
-    say()
-    say(style(BOLD, "Press Return to open the store."))
-    read_line()
-    try:
-        state.write_private(seen, b"")
-    except OSError:
-        pass
-    say()
 
 
 def local_network_first():
@@ -143,7 +108,7 @@ def local_network_first():
 
 def _ask_local_network(addr):
     from .pairing import mdns
-    question = mdns.header(0, flags=0, questions=1) + mdns.name("_remotepairing._tcp.local") + b"\x00\x0c\x00\x01"
+    question = mdns.question("_remotepairing._tcp.local", mdns.PTR)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.sendto(question, (addr, mdns.PORT))
@@ -225,8 +190,13 @@ def show_again(there):
     loads nothing and adds no history entry: M8), else opened here."""
     from . import bridge
     window = bridge.context()
-    if window and (there.ask("api/action", {"action": "window_shows", "window": window}) or {}).get("message") == "yes" \
-            and ashell.show_browser():
+    shows = (there.ask("api/action", {"action": "window_shows", "window": window}) or {}).get("message")
+    if shows == "own":
+        return          # BariStore's own view is over this window: a-Shell's browser would show under it
+    if shows == "other":
+        say(texts.tr("BariStore is open in its other window."))     # the store brings that window in front
+        return
+    if shows == "yes" and ashell.show_browser():
         return
     show_page(there.url())
 
@@ -277,12 +247,27 @@ def main(argv, restarted=False, kept=None):
     os.makedirs(state.home(), exist_ok=True)
     shortcut = leave_group_folder()
     command = argv[0] if argv else None
+    if command == "--safe-mode":
+        from . import modules
+        modules.safe_mode()
+        running = Running.load()
+        if running:
+            running.ask("api/action", {"action": "modules", "op": "master", "value": False, "safe": True})
+        command = None
+    if command in ("module", "action"):
+        if argv == ["module", "list"]:
+            from . import modules
+            for r in modules.listed():
+                say(r["manifest"]["id"] + " " + r["manifest"]["version"])
+            return 0
+        argv = ["open"] + argv
+        command = "open"
     if command in ("--version", "-V"):
         say("baristore %s" % VERSION)
         return 0
     if command == "log":
         from . import app, doctor
-        say(doctor.report(app.App(), False))
+        say(doctor.report(app.App(reading=True), False))
         return 0
     if command == "open":
         kept = {} if kept is None else kept
@@ -299,7 +284,7 @@ def main(argv, restarted=False, kept=None):
         progress()
         there, busy = task_store(running)
         if command == "refresh":
-            return refresh(there, busy)
+            return refresh_command(argv[1:], there, busy)
         if argv[1] == "lc":
             return open_jit_lc(argv[2], argv[3] if len(argv) > 3 else None, there, busy)
         return open_jit(argv[1], argv[2] if len(argv) > 2 else None, there, busy)
@@ -391,10 +376,9 @@ def open_jit(name, script, there, busy):
 def open_jit_lc(bundle_id, script, there, busy):
     """`baristore openjit lc APP [script]`: an app inside LiveContainer, by its
     identifier, opened with JIT at once (no page, no LiveContainer screen)."""
-    from . import app as app_mod, lcapps
+    from . import app as app_mod
     from .device import jit
-    known = next((a for a in (lcapps.saved() or {"apps": []})["apps"]
-                  if a["bundle_id"].lower() == bundle_id.lower()), None)
+    known = app_mod.saved_lc_app(bundle_id)
     name = known["name"] if known else bundle_id
     failing = app_mod.ended("JIT for %s" % name, False)
     if script is not None and not jit.known(script):
@@ -507,6 +491,57 @@ def follow_there(r, request, failing):
             return 0 if ended(task, failing) else 1
 
 
+def refresh_command(args, there, busy):
+    """Optional machine-readable progress and a bounded wait before a Shortcut refresh."""
+    global progress
+    verbose = "--progress" in args
+    seconds = next((a.partition("=")[2] for a in args if a.startswith("--wait-wifi=")), "0")
+    if not verbose and seconds == "0":
+        return refresh(there, busy)
+    if not seconds.isascii() or not seconds.isdigit() or len(seconds) > 3 or int(seconds) > 300:
+        say("Usage: baristore refresh [--progress] [--wait-wifi=0..300]")
+        return 2
+    from .pairing import netinfo
+    original = progress
+    last = None
+
+    def emit(value):
+        if verbose:
+            say("STATUS: " + value)
+
+    def update(task=None):
+        nonlocal last
+        original(task)
+        step = (task or {}).get("step")
+        if step and step != last and not task.get("done"):
+            emit("STEP " + one_line(step))
+            last = step
+
+    progress = update
+    try:
+        emit("STARTED")
+        if netinfo.wifi_joined() is False:
+            emit("NO_WIFI")
+            if int(seconds):
+                end = time.monotonic() + int(seconds)
+                emit("WAITING_FOR_NETWORK")
+                while netinfo.wifi_joined() is not True:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        say(texts.tr("Not on Wi-Fi. Join Wi-Fi and try again."))
+                        emit("FAILED")
+                        return 1
+                    original({"step": "Not on Wi-Fi. Join Wi-Fi and try again."})
+                    time.sleep(min(1, left))
+                emit("RETRYING")
+                there, busy = task_store(Running.load())
+        result = refresh(there, busy)
+        emit("FAILED" if result else "COMPLETED")
+        return result
+    finally:
+        progress = original
+
+
 def refresh(there, busy):
     """`baristore refresh`: Refresh all, by the running store (`there`), else
     here without the page (the Refresh all Shortcut, docs/shortcut.md; in the
@@ -543,7 +578,6 @@ def serve(saved, restarted, kept, link=None):
     if not restarted:
         say(style(BOLD, "BariStore %s" % VERSION))
         say()
-        first_start()
         local_network_first()
     port = free_port(saved.port if saved else None)
     running = Running(port, saved.key if saved else os.urandom(16).hex())
@@ -551,22 +585,30 @@ def serve(saved, restarted, kept, link=None):
     store = app_mod.App()
     events = queue.Queue()
     store.on_updated = lambda: events.put("updated")
-    bridge = bridge_mod.Bridge.make()
+    bridge = bridge_mod.Bridge.make(own=kept.pop("own", None))
     server = web.Web(store, port, running.key, lambda: events.put("quit"), bridge)
     try:
         server.start()
     except OSError as e:
         say("Cannot serve the page on port %d: %s" % (port, e))
+        bridge.stop()       # an own view an update handed over goes with the terminal
         return 1
+    updating = False
     try:
         bridge.catch_links(store.open_link, lambda: not server.quitting)
         if link is not None:
             store.open_link(link)
-        return serving(store, server, bridge, running, saved, restarted, kept, events)
+        code = serving(store, server, bridge, running, saved, restarted, kept, events)
+        updating = code == UPDATED
+        return code
     finally:
         # a-Shell's link handler, swipes and bar as they were, however BariStore ends (an update starts again into
-        # the next build, whose page asks for the bridge again).
-        bridge.stop()
+        # the next build, whose page asks for the bridge again). BariStore's own view goes with the terminal, but
+        # for an update: it is handed to the next build.
+        bridge.stop(keep=updating)
+        own = bridge.hand_over() if updating else None
+        if own:
+            kept["own"] = own
 
 
 def serving(store, server, bridge, running, saved, restarted, kept, events):
@@ -578,9 +620,14 @@ def serving(store, server, bridge, running, saved, restarted, kept, events):
     if moved and restarted:
         # The page waits at the last build's address: it is sent to this one.
         log("baristore: port %d was taken; the page moves to %d" % (saved.port, running.port))
-    if not restarted or moved:
-        # This window may still show the page of the last run, at this address: brought in front, it loads this
-        # run's by itself (M8). Else opened.
+    if bridge.own is not None:
+        # An update's last build left its own view: it loads this run's page by itself, unless the port moved.
+        if moved:
+            bridge.load(running.url())
+    elif not bridge.present(running.url(), bridge_mod.context(), state.settings()["theme"]) and (not restarted or moved):
+        # The page is shown in BariStore's own view, an update from a build that had none too. Where that cannot be:
+        # this window may still show the page of the last run, at this address: brought in front, it loads this
+        # run's by itself (M8). Else a-Shell's browser opens it.
         if moved or not bridge.window_shows(bridge_mod.context(), running.url()) or not ashell.show_browser():
             show_page(running.url())
     if not restarted:

@@ -286,7 +286,12 @@ class Packing:
     def __init__(self, out_path, source_path):
         self.reader = zipfile.ZipFile(source_path)
         self.source = open(source_path, "rb")
-        self.zip = ZipWriter(out_path)
+        try:
+            self.zip = ZipWriter(out_path)
+        except BaseException:
+            self.reader.close()
+            self.source.close()
+            raise
         self.requests = set()
 
     def close(self):
@@ -549,14 +554,13 @@ class Ipa:
                     packing.zip.add(path, entry.data, entry.mode)
             return packing.zip.finish()
         finally:
-            packing.reader.close()
-            packing.source.close()
+            packing.close()
 
 
 # What LiveContainer leaves out of its own copies (LCUtils.m, archiveIPAWithBundleName, read 2026-12-01).
 COPY_LEAVES_OUT = ("PlugIns/", "Frameworks/SideStoreSupport.framework/", "Frameworks/SideStore.framework/",
                    "Frameworks/SideStoreApp.framework/", "Intents.intentdefinition", "ViewApp.intentdefinition",
-                   "Metadata.appintents/", "Metadata.appintents")
+                   "Metadata.appintents")
 
 
 def new_uuid(macho):
@@ -627,6 +631,38 @@ def livecontainer_copy(ipa, name, team):
     ipa.files[new] = Entry(new_uuid(data), entry.mode)
     info["CFBundleExecutable"] = name
     ipa.write_info(app.dir, info)
+
+
+def rename_app(ipa, main, name):
+    """Keep executable, extension names and identifiers intact. A translated
+    InfoPlist.strings takes precedence over the main Info.plist on iOS."""
+    import json
+    import re
+    info = dict(main.info)
+    info["CFBundleDisplayName"] = name
+    ipa.write_info(main.dir, info)
+    main.name, main.info = name, info
+    name_text = json.dumps(name, ensure_ascii=False)
+    for path, entry in list(ipa.files.items()):
+        if not re.fullmatch(re.escape(main.dir) + r"/[^/]+\.lproj/InfoPlist\.strings", path):
+            continue
+        with archive(ipa.path) as z:
+            if entry.raw.file_size > 4 << 20:
+                raise BundleError("The localized app name cannot be changed.")
+            raw = z.read(entry.raw)
+        values = _plist(raw)
+        if isinstance(values, dict):
+            values["CFBundleDisplayName"] = name
+            data = plistlib.dumps(values, fmt=plistlib.FMT_BINARY)
+        else:
+            encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+            text = raw.decode(encoding)
+            pattern = r'(?m)(^\s*"?CFBundleDisplayName"?\s*=\s*)"(?:[^"\\]|\\.)*"'
+            text, n = re.subn(pattern, lambda m: m[1] + name_text, text)
+            if not n:
+                text += '\n"CFBundleDisplayName" = ' + name_text + ';\n'
+            data = text.encode(encoding)
+        ipa.put(path, data, entry.mode, hashed=True)
 
 
 def replace_icon(ipa, app, picture):

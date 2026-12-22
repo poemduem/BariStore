@@ -119,6 +119,9 @@ class Open(unittest.TestCase):
 class Store(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Each parallel suite owns its own simulated Documents folder.
+        cls.previous_home = state.home()
+        os.environ["BARISTORE_HOME"] = os.path.join(cls.previous_home, ".baristore")
         os.makedirs(state.home(), exist_ok=True)
         cls.app = app_mod.App()
         with socket.socket() as s:
@@ -130,6 +133,7 @@ class Store(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.web.stop()
+        os.environ["BARISTORE_HOME"] = cls.previous_home
 
     def post(self, route, body):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
@@ -144,7 +148,7 @@ class Store(unittest.TestCase):
         # What setup here made before is replaced.
         with open(state.path("anisette-other-00000000.plist"), "wb") as f:
             f.write(b"x")
-        state.save_settings({"oled": True})
+        state.save_settings({"oled": False})
         r = self.post("/api/switch", {"text": seal(payload), "password": "wrong password"})
         self.assertFalse(r["ok"])
         self.assertFalse(os.path.exists(state.path("account.plist")))
@@ -162,7 +166,9 @@ class Store(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         s = self.app.snapshot()
         self.assertTrue(s["setup"]["paired"] and s["setup"]["signed_in"])
-        self.assertEqual((s["setup"]["team"], s["setup"]["free"], s["setup"]["udid"]), ("TEAM", True, record.peer.udid))
+        self.assertEqual((s["setup"]["team"], s["setup"]["free"], self.app.i["setup"]["udid"]),
+                         ("TEAM", True, record.peer.udid))
+        self.assertNotIn("udid", s["setup"])            # the page does not need it
         self.assertEqual((s["settings"]["setup_done"], s["settings"]["theme"]), (True, "dark"))
         self.assertNotIn("switch_hidden", s["settings"])
         e = install.installed()[0]
