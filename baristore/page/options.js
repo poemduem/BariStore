@@ -56,7 +56,8 @@ VIEWS.account = () => {
     esc(set.anisette ? set.anisette.replace(/^https?:\/\//, "") : t("Automatic")));
   const body = st.signed_in ? `<div class="card"><div class="li"><div class="grow"><div class="ell b" dir="auto">${esc(st.name || st.email)}</div><div class="muted small ell" dir="auto">${esc(st.name ? st.email : st.team_name || st.team)}</div></div></div></div>
     <div class="card ics" style="margin-top:22px">${navRow("push({kind:'certs'})", sq("cert", COLOURS.purple), t("Apple certificates"))}${anisette}</div>
-    <div class="card" style="margin-top:22px"><button class="li tap danger" onclick="confirmSignOut()"><span class="grow t center">${t("Sign out")}</span></button></div>`
+    <div class="card" style="margin-top:22px"><button class="li tap" onclick="actShown('reauthenticate')"><span class="grow t center">${t("Sign in again")}</span></button>
+      <button class="li tap danger" onclick="confirmSignOut()"><span class="grow t center">${t("Sign out")}</span></button></div>`
     : `<div class="card"><div class="li"><div class="grow muted">${t("Not signed in.")}</div>
       <button class="get fill" onclick="signIn()">${t("Sign in")}</button></div></div>
     <div class="card ics" style="margin-top:22px">${anisette}</div>`;
@@ -337,7 +338,7 @@ const drafts = {};
 OPEN.report = (p) => { p.draft = drafts[p.type] || (drafts[p.type] = { title: "", text: "", logs: true }); };
 VIEWS.report = (p) => {
   const bug = p.type === "bug", d = p.draft;
-  return pageHtml(bug ? t("Report a problem") : t("Request or suggestion"), `<p class="foot" style="padding-top:0">${bug ? t("What did you do, what happened, and what did you expect?") : t("What would you like BariStore to do, and why?")}</p>
+  return pageHtml(bug ? t("Report a problem") : t("Request or suggestion"), `<p class="foot" style="padding-top:0"><strong>${t("Write the title and description in English.")}</strong><br>${bug ? t("What did you do, what happened, and what did you expect?") : t("What would you like BariStore to do, and why?")}</p>
     <div class="card" style="margin-top:14px"><input class="field" maxlength="120" placeholder="${t("Title")}" value="${esc(d.title)}" oninput="cur().draft.title=this.value">
       <textarea class="field" rows="7" maxlength="4000" placeholder="${bug ? t("What happened") : t("Your idea")}" oninput="cur().draft.text=this.value">${esc(d.text)}</textarea></div>
     ${lab(t("Photos"))}<div class="card"><div class="photos" id="photos">${photosHtml(d)}</div></div>
@@ -430,7 +431,8 @@ async function sendReport() {
   const r = await actShown("report_preview", data);
   if (!r.ok || p !== cur() || alertBox || photos.length !== (d.photos || []).length || photos.some((x, i) => x !== d.photos[i]) || d.title !== data.title || d.text !== data.text || (bug && d.logs) !== data.logs) return;
   ask({ title: bug ? (d.logs ? t("Logs are being sent") : t("Logs are off")) : t("Review"),
-    message: t("Review and submit on GitHub. Issues are public."), ok: t("Continue on GitHub"),
+    message: t("Write the title and description in English.") + " " + t("Review and submit on GitHub. Issues are public."),
+    ok: t("Continue on GitHub"),
     html: `<pre class="preview" dir="auto">${esc(r.preview)}</pre>`,
     run: () => openReport(p, data, photos, r.token) });
 }

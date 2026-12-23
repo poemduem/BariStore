@@ -94,7 +94,7 @@ jobs:
           ).decode().splitlines() if f]
 
           for path in conflicts:
-              if path == "baristore/__init__.py":
+              if path == "baristore/__init__.py" or path.startswith("docs/"):
                   subprocess.check_call(["git", "checkout", "--theirs", path])
                   subprocess.check_call(["git", "add", path])
               elif path in UPSTREAM_ONLY:

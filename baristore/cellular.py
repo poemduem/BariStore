@@ -17,6 +17,40 @@ DEFAULT_ON_DELAY = 1.0
 POLL_TIMEOUT = 2.0
 POLL_INTERVAL = 0.2
 
+SETTINGS_DEFAULTS = {
+    "cellular_refresh": False,
+    "cellular_off_shortcut": DEFAULT_OFF_SHORTCUT,
+    "cellular_on_shortcut": DEFAULT_ON_SHORTCUT,
+    "cellular_off_delay": DEFAULT_OFF_DELAY,
+    "cellular_on_delay": DEFAULT_ON_DELAY,
+}
+
+
+def register_settings():
+    """Registers cellular refresh keys into state.DEFAULTS without modifying
+    baristore/state.py so upstream settings additions merge cleanly."""
+    for k, v in SETTINGS_DEFAULTS.items():
+        state.DEFAULTS.setdefault(k, v)
+    if not getattr(state._merge, "_cellular_wrapped", False):
+        orig_merge = state._merge
+
+        def _merge_with_numeric(into, patch):
+            if isinstance(patch, dict):
+                coerced = dict(patch)
+                for k in ("cellular_off_delay", "cellular_on_delay"):
+                    v = coerced.get(k)
+                    if type(v) is int:
+                        coerced[k] = float(v)
+                orig_merge(into, coerced)
+            else:
+                orig_merge(into, patch)
+
+        _merge_with_numeric._cellular_wrapped = True
+        state._merge = _merge_with_numeric
+
+
+register_settings()
+
 
 def sanitize_shortcut_name(name, fallback=""):
     """Strips control characters, slashes and colons, trims whitespace, caps at

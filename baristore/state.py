@@ -117,12 +117,11 @@ def read_text(name, default=""):
 # Keep the original identifier for a certificate's installs, issue 57),
 # whether setup is done, the anisette server chosen in Options ("" =
 # automatic), the anisette servers the user added, the sources whose news
-# is off, and cellular refresh settings.
+# is off.
 DEFAULTS = {"theme": "system", "language": "", "oled": True, "increased_memory": False,
             "remove_extensions": False, "install_main_profile": "", "keep_id": True, "setup_done": False,
-            "anisette": "", "anisette_servers": [], "jit_scripts": {}, "news_off": [],
-            "cellular_refresh": False, "cellular_off_shortcut": "TurnOffData",
-            "cellular_on_shortcut": "TurnOnData", "cellular_off_delay": 1.0, "cellular_on_delay": 1.0}
+            "anisette": "", "anisette_servers": [], "fallback_auto": True, "fallback_manual": False,
+            "jit_scripts": {}, "news_off": []}
 
 _settings_lock = threading.Lock()
 
@@ -131,11 +130,7 @@ def _merge(into, patch):
     """Known keys of `patch` with the same type replace the saved ones."""
     if isinstance(patch, dict):
         for k, v in patch.items():
-            if k not in into:
-                continue
-            if type(into[k]) is float and type(v) in (int, float):
-                into[k] = float(v)
-            elif type(into[k]) is type(v):
+            if k in into and type(into[k]) is type(v):
                 into[k] = v
 
 
