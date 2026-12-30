@@ -2,7 +2,7 @@
 parser, and the system resolver as a probe of mDNSResponder's cache.
 
 The announcement is one response (QR, AA; id 0; no questions) with PTR, SRV,
-TXT and A records; SRV, TXT and A carry the cache-flush bit. The same shape siboot and BariStore's rootshell build send (device-proven)."""
+TXT and A records; SRV, TXT and A carry the cache-flush bit. The same shape siboot sends (device-proven)."""
 
 import socket
 import struct
@@ -79,6 +79,16 @@ def _read_name(p, i):
         labels.append(p[i + 1:i + 1 + n].decode("utf-8", "replace"))
         i += 1 + n
     return ".".join(labels), end if end is not None else i
+
+
+def txt(rdata):
+    """A TXT record's keys and values."""
+    out, i = {}, 0
+    while i < len(rdata):
+        k, _, v = rdata[i + 1:i + 1 + rdata[i]].decode("utf-8", "replace").partition("=")
+        out.setdefault(k, v)
+        i += 1 + rdata[i]
+    return out
 
 
 def parse(p):

@@ -1,11 +1,10 @@
 """Lockdown-style services reached through RSD ("*.shim.remote"): u32 BE
 length + XML plist, opened with the RSDCheckin exchange. On top: AFC,
-installation_proxy, house_arrest, misagent, heartbeat and lockdown GetValue."""
+installation_proxy, house_arrest, misagent and lockdown GetValue."""
 
 import os
 import plistlib
 import struct
-import threading
 import time
 import uuid
 
@@ -17,7 +16,7 @@ AFC = ("com.apple.afc.shim.remote",)
 INSTALL = ("com.apple.mobile.installation_proxy.shim.remote",)
 HOUSE_ARREST = ("com.apple.mobile.house_arrest.shim.remote",)
 MISAGENT = ("com.apple.misagent.shim.remote",)
-HEARTBEAT = ("com.apple.mobile.heartbeat.shim.remote",)
+COMPANION = ("com.apple.companion_proxy.shim.remote",)
 
 
 class ServiceError(Exception):
@@ -25,7 +24,8 @@ class ServiceError(Exception):
 
 
 class InstallUnconfirmed(ServiceError):
-    """The install was submitted, but its final reply was lost."""
+    """The install was submitted, but its final reply was lost: iOS may still be at it, reading the package, which
+    is left where it is (`clear_staging` once that is known)."""
 
 
 class ServiceConn:
@@ -62,9 +62,7 @@ class ServiceConn:
         if n == 0 or n > 64 << 20:
             raise ServiceError("bad plist length %d" % n)
         try:
-            # The length is read: the body is read whole, whatever `timeout` (heartbeat's is short), or the
-            # next message would start in the middle of this one.
-            d = plistlib.loads(self.conn.read_exact(n, max(timeout, 60)))
+            d = plistlib.loads(self.conn.read_exact(n, timeout))
         except plistlib.InvalidFileException as e:
             raise ServiceError(str(e)) from e
         if not isinstance(d, dict):
@@ -76,49 +74,51 @@ class ServiceConn:
         return self.recv()
 
 
-# --- heartbeat -------------------------------------------------------------------
+# --- lockdown ------------------------------------------------------------------
 
-def heartbeat(session, done):
-    """Answers the device's heartbeat ("Marco", then "Polo") until `done` is
-    set or the device goes to sleep: iOS closes the service connections of a
-    host that stops answering it (jkcoxson/idevice heartbeat.rs), and
-    StikDebug keeps it answered for as long as a debug session lasts."""
-    s = ServiceConn.open(session, HEARTBEAT)
+def lockdown_value(session, key, **domain):
+    """A value lockdown keeps under `key` (`Domain`: which of them), None when it does not say."""
+    s = ServiceConn.open(session, LOCKDOWN)
     try:
-        while not done.is_set():
-            try:
-                d = s.recv(3)
-            except TimeoutError:
-                continue
-            if d.get("Command") == "SleepyTime":
-                log("heartbeat: the device goes to sleep")
-                return
-            if "Interval" in d or d.get("Command") == "Marco":
-                s.send({"Command": "Polo"})
+        return s.request({"Label": "BariStore", "Request": "GetValue", "Key": key, **domain}).get("Value")
     finally:
         s.close()
 
-
-# --- lockdown ------------------------------------------------------------------
 
 def developer_mode(session):
     """True/False for Developer Mode, None when the device does not say."""
-    s = ServiceConn.open(session, LOCKDOWN)
+    v = lockdown_value(session, "DeveloperModeStatus", Domain="com.apple.security.mac.amfi")
+    return v if isinstance(v, bool) else None
+
+
+# --- companion_proxy -------------------------------------------------------------
+
+def companion(session, request):
+    """companion_proxy's answer. It answers one request on a connection and closes it (1.6.8-alpha.2, on device)."""
+    s = ServiceConn.open(session, COMPANION)
     try:
-        reply = s.request({"Label": "BariStore", "Request": "GetValue", "Domain": "com.apple.security.mac.amfi",
-                           "Key": "DeveloperModeStatus"})
+        return s.request(request)
     finally:
         s.close()
-    v = reply.get("Value")
-    return v if isinstance(v, bool) else None
+
+
+def paired_watches(session):
+    """The UDIDs of the Apple Watches paired with this iPhone."""
+    reply = companion(session, {"Command": "GetDeviceRegistry"})
+    udids = reply.get("PairedDevicesArray")
+    if isinstance(udids, list):
+        return [u for u in udids if isinstance(u, str) and u]
+    if reply.get("Error") == "NoPairedWatches":
+        return []
+    raise ServiceError("the device did not list its watches: %r" % (reply.get("Error"),))
 
 
 # --- AFC -----------------------------------------------------------------------
 
 AFC_MAGIC = b"CFA6LPAA"
 OP_STATUS, OP_DATA, OP_READ_DIR, OP_REMOVE, OP_MKDIR = 0x01, 0x02, 0x03, 0x08, 0x09
-OP_OPEN, OP_OPEN_RESULT, OP_READ, OP_WRITE, OP_CLOSE = 0x0D, 0x0E, 0x0F, 0x10, 0x14
-READ, WRITE_TRUNCATE = 1, 3
+OP_OPEN, OP_OPEN_RESULT, OP_READ, OP_WRITE, OP_SEEK, OP_CLOSE = 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x14
+READ, READ_WRITE, WRITE_TRUNCATE = 1, 2, 3
 
 
 class Afc:
@@ -177,13 +177,19 @@ class Afc:
     def _fclose(self, handle):
         self._op(OP_CLOSE, struct.pack("<Q", handle))
 
-    def write_file(self, path, f, total, progress=lambda done, total: None):
+    def _seek(self, handle, at):
+        """`at` bytes from the file's start (whence 0)."""
+        if at:
+            self._op(OP_SEEK, struct.pack("<QQq", handle, 0, at))
+
+    def write_file(self, path, f, total, progress=lambda done, total: None, at=None):
         """Writes `total` bytes from the file object `f` to `path`, 1 MiB per
         write, as libimobiledevice's afcclient and idevice use (each write is
-        a round trip to the device)."""
-        handle = self._fopen(path, WRITE_TRUNCATE)
+        a round trip to the device). `at`: into the file as it is, from there."""
+        handle = self._fopen(path, WRITE_TRUNCATE if at is None else READ_WRITE)
         sent = 0
         try:
+            self._seek(handle, at)
             while True:
                 chunk = f.read(1 << 20)
                 if not chunk:
@@ -199,12 +205,14 @@ class Afc:
             raise
         self._fclose(handle)
 
-    def read_file(self, path, limit):
+    def read_file(self, path, limit, at=0):
+        """At most `limit` bytes of `path`, from `at` on."""
         handle = self._fopen(path, READ)
         out = bytearray()
         try:
+            self._seek(handle, at)
             while len(out) < limit:
-                block = self._op(OP_READ, struct.pack("<QQ", handle, 256 * 1024))
+                block = self._op(OP_READ, struct.pack("<QQ", handle, min(256 * 1024, limit - len(out))))
                 if not block:
                     break
                 out += block
@@ -218,35 +226,36 @@ class Afc:
 
 # --- installation_proxy -----------------------------------------------------------
 
-def install(session, ipa, progress):
-    """Keep the device's service connections alive through upload and verification."""
-    done = threading.Event()
+STAGING = "/PublicStaging"
 
-    def keep_alive():
-        try:
-            heartbeat(session, done)
-        except Exception as error:
-            if not done.is_set():
-                log("install: heartbeat unavailable: %s" % error)
 
-    if HEARTBEAT[0] in getattr(session, "services", {}):
-        threading.Thread(target=keep_alive, daemon=True, name="install-heartbeat").start()
+def clear_staging(session):
+    """Deletes the packages BariStore left in the device's staging folder: the one just installed, and those of an
+    install a-Shell was closed in the middle of, which took their whole size for good."""
     try:
-        _install(session, ipa, progress)
-    finally:
-        done.set()
+        afc = Afc.open(session)
+        try:
+            for name in afc.read_dir(STAGING):
+                if name.startswith("baristore-") and name.endswith(".ipa"):
+                    afc.remove(STAGING + "/" + name)
+        finally:
+            afc.close()
+    except Exception as e:
+        log("install: staging folder not cleared: %s" % e)
 
 
-def _install(session, ipa, progress):
+def install(session, ipa, progress, licence=None):
     """Uploads the IPA at `ipa` (read from the file a piece at a time) to
-    /PublicStaging and installs it as a developer package."""
-    remote = "/PublicStaging/baristore-%s.ipa" % uuid.uuid4().hex[:12]
+    /PublicStaging and installs it as a developer package; with `licence` as
+    the App Store's app it is (install.store_licence)."""
+    clear_staging(session)
+    remote = STAGING + "/baristore-%s.ipa" % uuid.uuid4().hex[:12]
     started = time.monotonic()
     size = os.path.getsize(ipa)
     afc = Afc.open(session)
     try:
         try:
-            afc.mkdir("/PublicStaging")
+            afc.mkdir(STAGING)
         except ServiceError:
             pass
         def sent(done, total):
@@ -261,10 +270,12 @@ def _install(session, ipa, progress):
         afc.close()
     secs = max(time.monotonic() - started, 0.001)
     log("install: sent %d MB in %.1f s (%.1f MB/s)" % (size // 1000000, secs, size / 1e6 / secs))
+    unconfirmed = False
     try:
         s = ServiceConn.open(session, INSTALL)
         try:
-            s.send({"Command": "Install", "ClientOptions": {"PackageType": "Developer"}, "PackagePath": remote})
+            s.send({"Command": "Install", "ClientOptions": {"PackageType": "Developer"} if licence is None else licence,
+                    "PackagePath": remote})
             progress("Installing", None)
             highest, phase = 0, ""
             last_status = ""
@@ -273,6 +284,7 @@ def _install(session, ipa, progress):
                 try:
                     reply = s.recv(timeout=300)
                 except (TcpError, TimeoutError) as e:
+                    unconfirmed = True
                     log("install: lost installation_proxy reply after %.1f s: %s" % (time.monotonic() - started, e))
                     raise InstallUnconfirmed("Could not confirm installation. Check the device before retrying.") from e
                 if "Error" in reply:
@@ -306,14 +318,8 @@ def _install(session, ipa, progress):
         finally:
             s.close()
     finally:
-        try:
-            afc = Afc.open(session)
-            try:
-                afc.remove(remote)
-            finally:
-                afc.close()
-        except Exception:
-            pass
+        if not unconfirmed:
+            clear_staging(session)
 
 
 def uninstall(session, bundle_id):
@@ -344,13 +350,36 @@ def install_profile(session, profile):
         raise ServiceError("the device refused the profile (status %r)" % (status,))
 
 
-def installed_apps(session):
-    """User apps: bundle id, names, version, signer."""
+def remove_profile(session, ident):
+    """Removes the provisioning profile whose UUID is `ident`."""
+    s = ServiceConn.open(session, MISAGENT)
+    try:
+        reply = s.request({"MessageType": "Remove", "ProfileID": ident, "ProfileType": "Provisioning"})
+    finally:
+        s.close()
+    if reply.get("Status") != 0:
+        raise ServiceError("the device kept the profile (status %r)" % (reply.get("Status"),))
+
+
+def installed_profiles(session):
+    """Every provisioning profile on the device, whoever installed it."""
+    s = ServiceConn.open(session, MISAGENT)
+    try:
+        reply = s.request({"MessageType": "CopyAll", "ProfileType": "Provisioning"})
+    finally:
+        s.close()
+    if reply.get("Status") != 0 or not isinstance(reply.get("Payload"), list):
+        raise ServiceError("the device did not list its profiles (status %r)" % (reply.get("Status"),))
+    return [p for p in reply["Payload"] if isinstance(p, bytes)]
+
+
+def installed_apps(session, *more):
+    """User apps: bundle id, names, version, signer, and the keys of Info.plist `more` names."""
     s = ServiceConn.open(session, INSTALL)
     try:
         s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": "User", "ReturnAttributes": [
             "CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName", "CFBundleShortVersionString",
-            "CFBundleVersion", "SignerIdentity", "ProfileValidated", "Path"]}})
+            "CFBundleVersion", "SignerIdentity", "ProfileValidated", "Path", *more]}})
         apps = []
         while True:
             reply = s.recv()

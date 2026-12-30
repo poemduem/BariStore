@@ -69,11 +69,12 @@ DEFAULT_SOURCES = [
 RETIRED = ["https://gorlev.github.io/stremio-altstore/stremio-ios.json"]
 
 
-def source(url, name, identifier="", also=(), off=False, n=0):
+def source(url, name, identifier="", also=(), off=False, n=0, icon=""):
     """A source as listed: `off` a disabled one (kept, not read, its apps not
     shown), `n` the order it was added in (the catalog's: a drag changes
-    only the order shown)."""
-    s = {"url": url, "name": name, "error": "", "identifier": identifier, "also": list(also), "off": off, "n": n}
+    only the order shown), `icon` the picture it names for itself."""
+    s = {"url": url, "name": name, "error": "", "identifier": identifier, "also": list(also), "off": off, "n": n,
+         "icon": icon}
     if address(url) == address(OWN):
         s["own"] = True
     return s
@@ -146,7 +147,8 @@ def sources():
             n = d.get("n")
             s = source(d["url"], _text(d, "name") or default_name(d["url"]) or _host(d["url"]),
                        _text(d, "identifier"), [u for u in _list(d, "also") if isinstance(u, str)],
-                       d.get("off") is True, n if isinstance(n, int) and not isinstance(n, bool) else k)
+                       d.get("off") is True, n if isinstance(n, int) and not isinstance(n, bool) else k,
+                       _https(_text(d, "icon")))
             listed.append(s)
             have.update(address(u) for u in [s["url"]] + s["also"])
         seen = state.read_text("defaults-seen").splitlines()
@@ -215,7 +217,7 @@ def save_sources(listed):
     started (owner, 1.1.0)."""
     def saved(s):
         d = {"url": s["url"], "name": s["name"], "n": s["n"]}
-        d.update({k: s[k] for k in ("identifier", "also", "off") if s.get(k)})
+        d.update({k: s[k] for k in ("identifier", "also", "off", "icon") if s.get(k)})
         return d
 
     with _lock:
@@ -234,21 +236,23 @@ def save_sources(listed):
             raise SourceError("Could not save sources. Check free space and try again.") from e
 
 
-_client = None
+_clients = {}
 _client_lock = threading.Lock()
 
 
-def client():
+def client(url="", public=False):
     """One client for the whole store: it keeps connections for the next
-    request to the same host."""
-    global _client
+    request to the same host. Another for an address a module names (`url`,
+    `public`): it reaches the internet alone, nothing on the Wi-Fi."""
+    from . import modules
+    public = public or bool(url) and modules.names(url)
     with _client_lock:
-        if _client is None:
-            _client = http.Client(timeout=30, user_agent="BariStore/" + VERSION)
-        return _client
+        if public not in _clients:
+            _clients[public] = http.Client(timeout=30, user_agent="BariStore/" + VERSION, public=public)
+        return _clients[public]
 
 
-def get(c, url, accept):
+def get(c, url, accept, headers=None):
     """A GET tried again (after 1 s, then 3 s) when it got no answer at all or
     a server error: a connection can get lost (back from the background
     especially), and a source that failed at once answered a moment later
@@ -256,7 +260,7 @@ def get(c, url, accept):
     HttpError naming the cause."""
     for wait in (1, 3, None):
         try:
-            r = c.get(url, headers={"Accept": accept})
+            r = c.get(url, headers=dict(headers or {}, Accept=accept))
             if r.status < 500 or wait is None:
                 return r
             r.read()
@@ -276,6 +280,18 @@ def _text(v, k):
     if isinstance(x, (int, float)) and not isinstance(x, bool):
         return str(x)
     return ""
+
+
+def _https(u):
+    """`u` if it is an https address, else ""."""
+    u = u.strip()
+    return u if u.startswith("https://") and not any(ch.isspace() for ch in u) else ""
+
+
+def source_icon(doc):
+    """The picture a source names for itself: AltStore's `iconURL`, else
+    ESign's `META.repoIcon`; an https address only, else ""."""
+    return _https(_text(doc, "iconURL")) or _https(_text(doc.get("META"), "repoIcon"))
 
 
 def _size(v, k="size"):
@@ -306,7 +322,7 @@ def screenshots(a):
     out = urls(s.get("iphone")) + urls(s.get("ipad")) if isinstance(s, dict) else urls(s)
     if not out:
         out = urls(a.get("screenshotURLs"))
-    return [u for u in out if u.startswith(("https://", "http://"))][:6]
+    return [u for u in out if u.startswith(("https://", "http://"))][:12]
 
 
 def _numbers(version):
@@ -501,6 +517,8 @@ def offline():
 
 def why(e):
     """A sentence for what went wrong reaching a source; the log keeps the cause."""
+    if isinstance(e, http.ProxyError) and e.own:
+        return e.said
     text = str(e)
     if text.startswith("DNS lookup failed"):
         return NOT_FOUND
@@ -514,7 +532,7 @@ def why(e):
 
 
 def read_source(url, c=None):
-    """Fetches and reads one source: {"name", "identifier", "apps", "news"},
+    """Fetches and reads one source: {"name", "identifier", "icon", "apps", "news"},
     or SourceError. One that does not answer, or is no AltSource, is no
     source (M2, E9). Named as it names itself."""
     try:
@@ -531,8 +549,8 @@ def read_source(url, c=None):
         raise SourceError("It is not an AltSource.")
     s = source(url, _text(doc, "name") or default_name(url) or _host(url))
     name, apps = parse_source(doc, s)
-    return {"url": url, "name": name, "identifier": _text(doc, "identifier"), "apps": apps,
-            "news": parse_news(doc, name, url), "at": time.time()}
+    return {"url": url, "name": name, "identifier": _text(doc, "identifier"), "icon": source_icon(doc),
+            "apps": apps, "news": parse_news(doc, name, url), "at": time.time()}
 
 
 def _kept_path(url):
@@ -571,22 +589,40 @@ def _from_old_catalog(s, cached):
 
     def kept_version(v):
         return dict(v, source_url=s["url"], channel="" if v.get("channel") == "stable" else v.get("channel", ""))
-    apps = [dict(a, versions=[kept_version(v) for v in a["versions"] if mine(v.get("source_url", ""))])
-            for a in cached if any(mine(v.get("source_url", "")) for v in a.get("versions", []))]
+    apps = []
+    for a in cached:
+        versions = [v for v in a.get("versions", []) if mine(v.get("source_url", ""))]
+        if versions:
+            a = dict(a, **as_shown(a, versions[0]), versions=[kept_version(v) for v in versions])
+            a.pop("by_source", None)
+            apps.append(a)
     news = [n for n in cached_news() if n.get("source_url") == s["url"]]
-    return {"url": s["url"], "name": s["name"], "identifier": s["identifier"], "apps": apps, "news": news, "at": 0}
+    return {"url": s["url"], "name": s["name"], "identifier": s["identifier"], "icon": s.get("icon", ""),
+            "apps": apps, "news": news, "at": 0}
 
 
 def build(listed=None):
     """The catalog and the news of the sources that are on, from what each
     gave when last read, in the order they were added (a drag changes only
     the order shown); an app two sources have keeps the first's details and
-    both's versions. Written for the next start. A Built of the list as it
-    is now (`listed`: as the caller has it, else read)."""
+    both's versions, and what the others say of it differently (`by_source`).
+    Written for the next start. A Built of the list as it is now (`listed`:
+    as the caller has it, else read)."""
     with _lock:
         listed = with_errors(listed if listed is not None else sources())
         catalog, news = _build(listed)
         return Built(catalog, news, listed, _gen[0])
+
+
+# What a source says of an app; of one several sources list, each source's is shown with its versions (issue 146).
+SOURCE_FIELDS = ("name", "developer", "subtitle", "description", "icon", "tint", "screenshots", "category")
+
+
+def as_shown(app, v):
+    """What the source of `app`'s version `v` says of the app (SOURCE_FIELDS),
+    each the app's own where that source says nothing."""
+    said = (app.get("by_source") or {}).get(v.get("source_url")) or {}
+    return {k: said.get(k) or app.get(k) for k in SOURCE_FIELDS}
 
 
 def _build(listed):
@@ -613,6 +649,9 @@ def _build(listed):
                     if name and name != existing["name"]:
                         v["app_name"] = name
                     existing["versions"].append(v)
+            said = {k: app[k] for k in SOURCE_FIELDS if app.get(k) and app[k] != existing.get(k)}
+            if said:
+                existing.setdefault("by_source", {})[s["url"]] = said
             for k in ("icon", "screenshots", "category"):
                 if not existing.get(k):
                     existing[k] = app.get(k)
@@ -628,7 +667,7 @@ def _build(listed):
 
 def refresh(on_progress=None):
     """Reads every source that is on again (eight at a time); one that does
-    not answer keeps what it gave last. Its name and identifier go into the
+    not answer keeps what it gave last. Its name, identifier and icon go into the
     list as the list is when it ends (M1); one identifier is one source
     (AltStore adds a source once by it: a second address of it is kept as
     the first's, `also`). A Built."""
@@ -657,7 +696,7 @@ def refresh(on_progress=None):
             r = results.get(s["url"])
             if not isinstance(r, dict):
                 continue
-            s["name"], s["identifier"] = r["name"], r["identifier"]
+            s["name"], s["identifier"], s["icon"] = r["name"], r["identifier"], r.get("icon", "")
             first = firsts.setdefault(s["identifier"], s) if s["identifier"] else s
             if first is not s:
                 log("store: %s is %s (%s): left out" % (s["url"], first["url"], s["identifier"]))
@@ -713,7 +752,7 @@ def add(url, c=None, read=None):
                                                and x["identifier"] == read["identifier"]), None)
         if same is not None:
             raise SourceError("You have this source already: %s." % same["name"])
-        s = source(url, read["name"], read["identifier"], n=_next_n(listed))
+        s = source(url, read["name"], read["identifier"], n=_next_n(listed), icon=read.get("icon", ""))
         put(listed, s)
         keep(read, required=True)
         return s
@@ -748,6 +787,8 @@ def set_off(url, off, read=None):
         for s in listed:
             if s["url"] == url:
                 s["off"] = off
+                if read is not None:
+                    s["icon"] = read.get("icon", "")
                 return s
         raise SourceError("This source is no longer in your list.")
     with _lock:
@@ -793,7 +834,7 @@ def import_batch(reads):
             if address(u) in addresses or r["identifier"] in ids:
                 duplicates.append({"url": u})
                 continue
-            entry = source(u, r["name"], r["identifier"], n=first + len(accepted))
+            entry = source(u, r["name"], r["identifier"], n=first + len(accepted), icon=r.get("icon", ""))
             put(listed, entry)
             addresses[address(u)] = entry
             if r["identifier"]:
@@ -974,7 +1015,7 @@ def download(v, progress):
     if os.path.exists(path) and (not v["sha256"] or file_sha256(path) == v["sha256"].lower()) and whole_zip(path):
         return path
     try:
-        r = client().get(v["url"], timeout=1800)
+        r = client(v["url"], v.get("public", False)).get(v["url"])
     except http.HttpError as e:
         log("store: %s: %s" % (v["url"], e))
         raise RuntimeError("The IPA could not be downloaded. %s" % why(e)) from e

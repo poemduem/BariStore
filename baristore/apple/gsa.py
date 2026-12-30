@@ -32,7 +32,7 @@ class LoginError(Exception):
 
 
 class WrongPassword(LoginError):
-    """-20101 / -20970 / -22406, with Apple's own words. -22406 can also mean
+    """-20101 / -22406, with Apple's own words. -22406 can also mean
     Apple is throttling, or did not believe the anisette identity."""
 
     def __str__(self):
@@ -40,10 +40,36 @@ class WrongPassword(LoginError):
                 "wait a while" % self.args[0])
 
 
-class IdentityRefused(LoginError):
-    """Apple refused this anisette identity (-80045/-80046/-23782/-22410)."""
+class UnknownAccount(WrongPassword):
+    """-20970, before the password is sent: Apple knows no account by this address. (A request that does not name its
+    app got it too, whatever the address: APP.)"""
 
     def __str__(self):
+        return "Apple does not know this Apple ID (%s). Check the email address." % self.args[0]
+
+
+# The app a sign-in comes from: since 2026-12-25 Apple answers a password exchange that names none with -20970, without
+# looking at the account (issues 118, 121; SideInstaller 2.7.1 found it). Any name does; only that exchange needs it.
+APP = {"X-Apple-I-Client-Bundle-Id": "io.github.barismd.baristore", "X-Apple-Client-App-Name": "BariStore"}
+
+# "Possible environment mismatch": Apple refuses most new identities made without a serial number so, for good and before
+# it looks at the account; one made with anisette.SERIAL it takes. Every sideloader sends the same one, so Apple can stop
+# taking it: after SERIAL_TRIES refused with it the next are made without. A sign-in offers up to IDENTITIES of them, 4 s
+# each, on each of two servers.
+MISMATCH = -29004
+IDENTITIES = 5
+SERIAL_TRIES = 2
+
+
+class IdentityRefused(LoginError):
+    """Apple refused this anisette identity (-80045/-80046/-23782/-22410/-29004)."""
+
+    def mismatch(self):
+        return self.args[0].startswith("%d " % MISMATCH)
+
+    def __str__(self):
+        if self.mismatch():
+            return "Apple refused every new sign-in identity (%s). Your Apple ID is fine: try again later." % self.args[0]
         return "Apple refused the sign-in identity (%s)" % self.args[0]
 
 
@@ -75,6 +101,14 @@ class Other(LoginError):
     pass
 
 
+class IdentityLost(Other):
+    """anisette.IdentityLost, its `own` too."""
+
+    def __init__(self, message, own):
+        super().__init__(message)
+        self.own = own
+
+
 class Refused(Other):
     """Apple answered and refused (its Status, its token, HTTP 401)."""
 
@@ -86,6 +120,17 @@ class SessionEnded(LoginError):
         return "Apple ended the saved sign-in (%s). Sign in again in Options." % self.args[0]
 
 
+class SignInLost(SessionEnded):
+    """No anisette server takes the saved session's identity any more
+    (anisette.IdentityLost): as SessionEnded, Apple was not asked."""
+
+    def __str__(self):
+        return SIGN_IN_LOST
+
+
+SIGN_IN_LOST = "The saved sign-in no longer works. Sign in again in Options."
+
+
 def check(response):
     status = response.get("Status") if isinstance(response.get("Status"), dict) else {}
     code = status.get("ec", 0) if isinstance(status.get("ec", 0), int) else 0
@@ -93,9 +138,12 @@ def check(response):
         return
     what = "%d %s" % (code, status.get("em") or "")
     log("gsa: Apple answered %s" % what)
-    if code in (-20101, -20970, -22406):
+    if code == -20970:
+        raise UnknownAccount(what)
+    if code in (-20101, -22406):
         raise WrongPassword(what)
-    if code in (-80045, -80046, -23782, -22410):   # -22410: an identity provisioned under another client info
+    # -22410: an identity provisioned under another client info; MISMATCH: most new ones.
+    if code in (-80045, -80046, -23782, -22410, MISMATCH):
         raise IdentityRefused(what)
     if code == -20209:
         raise Stop("Apple locked this Apple Account for security reasons (%s); unlock it at iforgot.apple.com" % what)
@@ -229,11 +277,11 @@ class GrandSlam:
             # Only callers already queued during a failed scan share its
             # result. A later user retry can immediately use a repaired route.
             if self.failed_headers and requested < self.failed_headers[0]:
-                raise RuntimeError(self.failed_headers[1])
+                raise self.failed_headers[1]
             try:
                 h = self.anisette.headers(self.http, self)
             except RuntimeError as e:
-                self.failed_headers = (time.monotonic(), str(e))
+                self.failed_headers = (time.monotonic(), e)
                 raise
             self.failed_headers = None
             self.recent = (time.monotonic(), h)
@@ -253,6 +301,7 @@ class Account:
         self.session_key, self.c = session_key, c
         self.first_name, self.last_name = first_name, last_name
         self.xcode_token, self.xcode_expiry_ms = xcode_token, xcode_expiry_ms
+        self.ident = state.account      # which of the Apple IDs here it is (accounts.py)
         self.ended = False      # the developer services refused its token (portal.SessionEnded)
 
     def name(self):
@@ -263,12 +312,12 @@ class Account:
         d = {"email": self.email, "adsid": self.adsid, "GsIdmsToken": self.idms_token, "sk": self.session_key,
              "c": self.c, "firstName": self.first_name, "lastName": self.last_name, "xcodeToken": self.xcode_token,
              "xcodeExpiry": int(self.xcode_expiry_ms)}
-        state.write_private(state.path("account.plist"), plistlib.dumps(d, fmt=plistlib.FMT_XML))
+        state.write_private(state.mine("account.plist", self.ident), plistlib.dumps(d, fmt=plistlib.FMT_XML))
 
     @classmethod
-    def load(cls):
+    def load(cls, ident=None):
         try:
-            with open(state.path("account.plist"), "rb") as f:
+            with open(state.mine("account.plist", ident), "rb") as f:
                 d = plistlib.load(f)
         except Exception:
             return None
@@ -276,6 +325,7 @@ class Account:
         b = lambda k: bytes(d.get(k)) if isinstance(d.get(k), bytes) else b""
         a = cls(s("email"), s("adsid"), s("GsIdmsToken"), b("sk"), b("c"), s("firstName"), s("lastName"),
                 s("xcodeToken"), d.get("xcodeExpiry") if isinstance(d.get("xcodeExpiry"), int) else 0)
+        a.ident = a.ident if ident is None else ident
         return a if a.email else None
 
     def token_fresh(self):
@@ -313,9 +363,9 @@ def _resync_sim(response):
     return None
 
 
-def _post(gs, url, body):
+def _post(gs, url, body, extra=None):
     try:
-        return gs.plist_post(url, body)
+        return gs.plist_post(url, body, extra)
     except RuntimeError as e:
         raise _gsa_failure(e) from e
 
@@ -325,6 +375,8 @@ def _other(f, *args):
         return f(*args)
     except LoginError:
         raise
+    except anisette.IdentityLost as e:
+        raise IdentityLost(str(e), e.own) from e
     except Exception as e:
         raise Other(str(e)) from e
 
@@ -341,14 +393,14 @@ def srp_login(gs, email, password):
         return request_body({"A2k": client.public(), "cpd": h.cpd(), "o": "init", "ps": ["s2k", "s2k_fo"],
                              "u": email})
 
-    r1 = _post(gs, url, init(headers))
+    r1 = _post(gs, url, init(headers), APP)
     # Windows-library servers get hsc 434 (-22421) on a machine's first
     # sign-in, with resync data for ADI; once applied, the same request works.
     sim = _resync_sim(r1)
     if sim is not None:
         log("gsa: Apple asked for an anisette resync (hsc 434)")
         headers = _other(gs.resync, sim)
-        r1 = _post(gs, url, init(headers))
+        r1 = _post(gs, url, init(headers), APP)
     check(r1)
 
     def data(d, k):
@@ -373,7 +425,7 @@ def srp_login(gs, email, password):
     session = _other(client.process, email.encode(), salt, b_pub, x)
 
     r2 = _post(gs, url, request_body({"M1": session.client_proof, "c": c, "cpd": headers.cpd(), "o": "complete",
-                                      "u": email}))
+                                      "u": email}), APP)
     check(r2)
     if not srp.same(data(r2, "M2"), session.server_proof):
         raise Other("Apple's server proof did not verify")
@@ -526,7 +578,10 @@ def check_code(gs, spd, way, code):
         if way == DEVICES:
             h = _second_factor_headers(gs, spd, False)
             h["security-code"] = code
-            reply = bare_plist(gs.http.get(gs.url("validateCode"), headers=h).read()) or {}
+            r = gs.http.get(gs.url("validateCode"), headers=h)
+            reply = bare_plist(r.read())
+            if reply is None:
+                raise Other("HTTP %d from Apple" % r.status)    # its server's error: the code was not looked at
             try:
                 check(reply)
                 return True
@@ -545,6 +600,8 @@ def check_code(gs, spd, way, code):
         error = service_error(reply)
         if error and error[0] != "-21669":
             raise Other("Apple refused the code: %s %s" % error)
+        if not error and (r.status == 429 or r.status >= 500):
+            raise Other("HTTP %d from Apple" % r.status)
         return False
     except (http.HttpError, RuntimeError) as e:
         raise Other(str(e)) from e
@@ -693,7 +750,7 @@ def _save_route(server, claim, adv):
     """The server, the claim and what the server advertised: the saved
     session needs no answer from that server to go on through another."""
     try:
-        state.write_private(state.path("anisette-server"), "%s\n%s\n%s\n%s" % (
+        state.write_private(state.mine("anisette-server"), "%s\n%s\n%s\n%s" % (
             server, claim, adv["client_info"].strip(), adv["user_agent"].strip()))
     except OSError:
         pass
@@ -702,7 +759,7 @@ def _save_route(server, claim, adv):
 def saved_route():
     """(server, claim, what it advertised or None) that signed in last, or
     None. A route from before 1.4.4 has two lines."""
-    lines = [l.strip() for l in state.read_text("anisette-server").splitlines()]
+    lines = [l.strip() for l in state.read_text(state.mine("anisette-server")).splitlines()]
     if not lines or not lines[0]:
         return None
     claim = lines[1] if len(lines) > 1 and lines[1] in anisette.CLAIMS else anisette.ADVERTISED
@@ -714,7 +771,7 @@ def saved_route():
 def login(email, password, ask, status):
     """Signs in through every server and claim in turn until one works.
 
-    * HTTP 503 from Apple, or -80045/-80046/-23782/-22410: Apple refused that
+    * HTTP 503 from Apple, or an IdentityRefused: Apple refused that
       client or identity before looking at the password; the next claim or
       server is tried. A claim refused with 503 on two servers is skipped
       after that (SideInstaller's AppleRefusals).
@@ -722,16 +779,20 @@ def login(email, password, ask, status):
       again on other servers (Apple decides it by the client).
     * -20101/-20970/-22406 (credentials) stop at once: more attempts with the
       same password risk a lock.
+    * An identity its own server refuses is made anew there, once.
+    * An identity Apple refuses with MISMATCH is made anew at once, there and
+      as the same client, up to IDENTITIES times; then one more server is
+      tried (a chosen server without fallback: twice as many there).
     * 429 and a locked account stop at once.
     * No URL bag from gsa.apple.com twice: Apple is not answering, which no
       other server changes (issue 53: "no anisette server answered" hid it)."""
     email = email.strip().lower()
-    last = Other("no anisette server answered")
-    refused, no_code, attempts, no_bag = [], [], 0, 0
+    last, silent = Other(anisette.NO_ANSWER), True
+    refused, no_code, attempts, no_bag, mismatched, numbered = [], [], 0, 0, 0, 0
     route = saved_route()
     anisette.refresh_routes()
     for server in anisette.attempts(route[0] if route else None):
-        if all(refused.count(c) >= 2 or c in no_code for c in anisette.CLAIMS):
+        if mismatched >= 2 * IDENTITIES or all(refused.count(c) >= 2 or c in no_code for c in anisette.CLAIMS):
             break
         try:
             adv = anisette.advertised(http_client(), server)
@@ -741,17 +802,22 @@ def login(email, password, ask, status):
             # Apple's answer to an earlier one is kept (issue 40: the last
             # server's 502 was all a failed sign-in said).
             if not attempts:
-                last = Other(str(e))
+                silent = silent and isinstance(e, anisette.Unanswered)
+                last = Other(anisette.words(not silent))
+                last.__cause__ = e
             continue
-        claims = list(anisette.CLAIMS)
+        claims, remade, kept = list(anisette.CLAIMS), set(), None
+        most = min(2 * IDENTITIES, mismatched + (IDENTITIES if len(anisette.routes()) > 1 else 2 * IDENTITIES))
         if route and route[0] == server:
             claims.remove(route[1])
             claims.insert(0, route[1])
-        for claim in claims:
+        for at, claim in enumerate(claims):
+            again, kept = kept, None
             if refused.count(claim) >= 2 or claim in no_code or not anisette.fits(adv, claim):
                 continue
             try:
-                gs = GrandSlam(server, adv, claim)
+                # A new identity goes on with the same session: Apple's URL bag is not asked for again.
+                gs = again or GrandSlam(server, adv, claim)
             except UrlBagFailed as e:
                 log("gsa: %s" % e)
                 if not attempts:
@@ -780,14 +846,28 @@ def login(email, password, ask, status):
                 last = e
             except IdentityRefused as e:
                 log("gsa: %s as %s: identity refused (%s)" % (host, claim, e.args[0]))
+                numbered += e.mismatch() and bool(gs.anisette.serial)
                 with gs.anisette_lock:
-                    gs.anisette.forget()
+                    gs.anisette.forget(anisette.SERIAL if numbered < SERIAL_TRIES else "")
                 last = e
+                if e.mismatch():
+                    mismatched += 1
+                    if mismatched >= most:
+                        break
+                    kept = gs
+                    claims.insert(at + 1, claim)
             except (WrongPassword, Stop, Cancelled):
                 raise
             except Other as e:
                 log("gsa: %s as %s: %s" % (host, claim, e))
+                if isinstance(e, IdentityLost) and e.own and claim not in remade:
+                    with gs.anisette_lock:
+                        gs.anisette.forget()
+                    remade.add(claim)
+                    claims.append(claim)
                 last = e
+                if again:
+                    break       # the server stopped making identities: the next one
     raise last
 
 
@@ -795,16 +875,22 @@ def resume():
     """Reuses the saved session: refreshes the Xcode token without a
     password, with the anisette identity that signed in (the token belongs
     to it; anisette.Anisette asks another server for its headers when its
-    own does not answer). SessionEnded when Apple refuses the session;
+    own does not answer). SessionEnded when Apple refuses the session,
+    SignInLost when no server takes that identity;
     RuntimeError when it could not be asked."""
     account = Account.load()
     if account is None:
         raise RuntimeError("not signed in")
     server, claim, adv = saved_route() or (anisette.routes()[0], anisette.ADVERTISED, None)
     if adv is None:
-        adv = anisette.advertised_for(http_client(), server, claim)
+        try:
+            adv = anisette.advertised_for(http_client(), server, claim)
+        except anisette.IdentityLost as e:
+            raise SignInLost(str(e)) from e
     gs = GrandSlam(server, adv, claim)
     if not account.token_fresh():
+        if gs.anisette.adi_pb is None:
+            raise SignInLost("the identity it was made with is gone")
         try:
             try:
                 app_token(gs, account)
@@ -818,6 +904,8 @@ def resume():
                     raise RuntimeError("Apple sign-in is unavailable (HTTP 503). Try again later.") from e
         except (WrongPassword, IdentityRefused, Refused) as e:
             raise SessionEnded(e.args[0] if e.args else type(e).__name__) from e
+        except IdentityLost as e:
+            raise SignInLost(str(e)) from e
         except LoginError as e:
             raise RuntimeError(str(e)) from e
         try:

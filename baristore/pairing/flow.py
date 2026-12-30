@@ -1,21 +1,24 @@
 """One pairing run in a-Shell: announce BariStore as a pairable host through
 the ways a-Shell has (announcer.py; docs/pairing.md) and wait for Settings to
 connect. The code is made when the device asks for it (after "Pair with
-BariStore" and the passcode), as Open Minis and rootshell did, and shown in
+BariStore" and the passcode), and shown in
 the page's Picture in Picture over Settings: a-Shell posts no notifications,
 and the Picture in Picture is also what keeps a-Shell running behind
-Settings. Up to three tries, each with a new code."""
+Settings. Where it does not (iOS paused it: issue 95), silent audio does from
+the first suspension until this pairing ends. Up to three tries, each with a
+new code."""
 
-import os
+import plistlib
 import threading
 import time
 
-from .. import ashell, state
+from .. import ashell, awake, state
 from ..log import line as log
 from . import announcer, identity
 
 DISPLAY_NAME = "BariStore"
 TRIES = 3
+FIRST_IOS = 27        # the first whose Settings pairs with an app
 WAIT_FOR_DEVICE = 10 * 60
 # The first sends happen with a-Shell in front (the tap on Pair), where iOS
 # asks for Local Network access; nothing sent by then means it was refused.
@@ -37,38 +40,52 @@ def load_record():
         return None
 
 
-def adopt_lab_pairing():
-    """The pairing the earlier a-Shell pairing tool (this branch before
-    BariStore, Documents/BariStore/data) made, when BariStore has none: the
-    same record, so the device need not pair again."""
-    if load_record() is not None:
-        return
-    old = os.path.join(os.path.dirname(state.home()), "BariStore", "data", "pairing.plist")
+class NotAPairingFile(Exception):
+    """The file cannot be used: the message says why."""
+
+
+def read_file(data):
+    """The PairingRecord in a pairing file made elsewhere (RPPairing: iloader, idevice_pair, StikDebug, SideStore, or
+    BariStore's own export), the only way below FIRST_IOS. A lockdown file is another thing: said so."""
     try:
-        with open(old, "rb") as f:
-            data = f.read()
-    except OSError:
-        return
-    record = identity.PairingRecord.from_bytes(data)
-    if record is not None:
-        state.write_private(record_path(), record.to_xml())
-        log("pair: took the pairing the pairing tool made with %s" % (record.peer.model or "this device"))
+        record, d = identity.PairingRecord.from_bytes(data), plistlib.loads(data)
+    except Exception:
+        record = d = None
+    if record is not None and isinstance(record.host.identifier, str) and record.host.identifier:
+        return record
+    if isinstance(d, dict) and "HostID" in d:
+        raise NotAPairingFile("This is a lockdown pairing file. BariStore needs a remote pairing file.")
+    raise NotAPairingFile("That is not a pairing file.")
+
+
+def by_file(version):
+    """Whether iOS `version` pairs only with a file: Settings pairs with an app from iOS 27 on."""
+    try:
+        return int(str(version).split(".")[0]) < FIRST_IOS
+    except ValueError:
+        return False
 
 
 class Failed(Exception):
     pass
 
 
-def run(on_event, cancelled=None):
-    """Pairs; the PairingRecord. `on_event(kind, value)`: ("waiting", None),
+def run(on_event, cancelled=None, keep=None):
+    """Pairs; the PairingRecord, which `keep` stores (this device's own: pairing.plist). `on_event(kind, value)`: ("waiting", None),
+    ("suspended", None),
     ("code", (code, attempt)), ("wrong", tries_left), ("paired", name).
     `cancelled` (an Event): the page's Cancel, within a second."""
     done = threading.Event()
     seen = {"wrong": 0}
+    held = []
 
     def on_state(st, text):
         if st == "announcing":
             on_event("waiting", None)
+        elif st == "suspended":
+            if not held:
+                held.append(awake.hold())
+            on_event("suspended", None)
         elif st == "code":
             on_event("code", (text, ann.tries))
         elif st == "wrong":
@@ -96,7 +113,7 @@ def run(on_event, cancelled=None):
             if waited > WAIT_FOR_DEVICE and ann.state in ("announcing", "wrong"):
                 raise Failed("Settings did not connect within 10 minutes")
         if ann.state == "paired" and ann.record:
-            state.write_private(record_path(), ann.record.to_xml())
+            (keep or (lambda r: state.write_private(record_path(), r.to_xml())))(ann.record)
             on_event("paired", ann.record.peer.name)
             return ann.record
         if seen["wrong"] >= TRIES:
@@ -104,6 +121,8 @@ def run(on_event, cancelled=None):
         raise Failed(_why(ann.error) if ann.error else "pairing stopped")
     finally:
         ann.stop()
+        for release in held:
+            release()
 
 
 def _why(error):

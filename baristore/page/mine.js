@@ -16,9 +16,9 @@ function refreshTimes() {
 }
 function mineRow(i) {
   const left = appLeft(i);
-  return `<button class="rowopen">${ringIcon(i, left)}<div class="grow"><div class="ell b" dir="auto">${esc(i.name)}</div><div class="ell muted small">${ver(i.version)}</div>
-    ${left ? `<div class="ell left ${left.cls}">${left.short}</div>` : ""}</div></button>
-    <button class="get" data-id="${esc(i.bundle_id)}" data-name="${esc(i.name)}" onclick="event.stopPropagation();refreshApp(this.dataset.id, this.dataset.name)">${t("Refresh")}</button>`;
+  return `<button class="rowopen">${ringIcon(i, left)}<div class="grow"><div class="b" dir="auto">${esc(i.name)}</div><div class="ell muted small">${ver(i.version)}</div>
+    ${left ? `<div class="left ${left.cls}">${left.short}</div>` : ""}</div></button>
+    ${i.options.keep_signature ? "" : `<button class="get" data-id="${esc(i.bundle_id)}" data-name="${esc(i.name)}" onclick="event.stopPropagation();refreshApp(this.dataset.id, this.dataset.name)">${t("Refresh")}</button>`}`;
 }
 function refreshApp(id, name) { haptic(); act("refresh", { bundle_id: id, name }).then((r) => { if (!r.ok) toast(r.message, true); }); }
 VIEWS.home_apps = (p) => {
@@ -210,10 +210,13 @@ function openMenu(row, detail = false) {
 function closeMenu() { menu = null; renderOverlay(); }
 function menuItems(i) {
   const lc = isLcKind(i.kind);
+  // Installed as it is signed: BariStore cannot sign, refresh or debug it.
+  const own = appButtons(i).map((b) => [b.key, b.name, "puzzle"]);
+  if (i.options.keep_signature) return [...own, ["details", t("Details"), "info"], "gap", ["delete", t("Delete app"), "trash"]];
   return [["jit", "JIT", "bolt"], ["refresh", t("Refresh"), "refresh"], ["icon", t("Change icon"), "image"],
     ...(lc ? [["cert", t("Give it the certificate"), "cert"]] : []),
     ...(PAIRING_KINDS.includes(i.kind) ? [["pairing", t("Give it the pairing file again"), "link"]] : []),
-    ["details", t("Details"), "info"], "gap", ["delete", t("Delete app"), "trash"]];
+    ...own, ["details", t("Details"), "info"], "gap", ["delete", t("Delete app"), "trash"]];
 }
 /** The row lifted where it was, its menu under it (above it near the bottom of the screen). */
 function menuHtml(m) {
@@ -242,6 +245,7 @@ function menuDo(what) {
   else if (what === "pairing") act("place_pairing", { bundle_id: id });
   else if (what === "details") push({ kind: "installed", id });
   else if (what === "delete") deleteApp(id, name);
+  else if (what.startsWith("mod:")) pressAppButton(id, what);
 }
 /** My Apps › an app: what its row and menu cannot hold. */
 VIEWS.installed = (p) => {
@@ -263,6 +267,13 @@ VIEWS.installed = (p) => {
   const refresh = `data-id="${esc(id)}" data-name="${esc(i.name)}" onclick="refreshApp(this.dataset.id, this.dataset.name)"`;
   // Its head as an app's page in Featured has it (owner, 1.4.3: its buttons were neither centred nor where the icon
   // ends): the icon in its ring beside its name, its time left, Refresh wide under them, JIT small.
+  if (i.options.keep_signature) return navBar(iconHtml(i, "i30"))
+    + `<div class="dhead ins solo" id="dhead">${ringIcon(i, left, "i120")}<div class="col"><h1 dir="auto">${esc(i.name)}</h1></div></div>
+      ${lab(t("About this app"))}<div class="card">${versionLine(i.version)}
+      ${i.expires ? line(t("Expires"), esc(dateText(i.expires, true))) : ""}${line(t("Signature"), t("Its own"))}${identifierRow([i.bundle_id])}</div>
+      ${foot(t("Keeps its own signature. No refresh needed."))}${appButtonRows(i)}
+      <div class="card" style="margin-top:22px"><button class="li tap danger" data-id="${esc(id)}" data-name="${esc(i.name)}" onclick="deleteApp(this.dataset.id, this.dataset.name)">
+        <span class="grow t center">${t("Delete app")}</span></button></div>`;
   return navBar(`${iconHtml(i, "i30")}`, `<button class="get fill late" ${refresh}>${t("Refresh")}</button>
       <button class="circ" aria-label="${t("Options")}" data-id="${esc(id)}" onclick="openMenu(this,true)">•••</button>`)
     + `<div class="dhead ins" id="dhead">${ringIcon(i, left, "i120")}<div class="col"><h1 dir="auto">${esc(i.name)}</h1>
@@ -277,12 +288,17 @@ VIEWS.installed = (p) => {
       ${line(t("Expires"), left ? esc(new Date(i.expires * 1000).toLocaleString(locale(), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })) : "–")}
       ${line(t("Increased Memory Limit"), esc(memory))}
       ${line(t("Extensions"), i.options.remove_extensions ? t("Removed") : i.options.main_profile ? t("Kept, on the main profile") : t("Kept"))}
+      ${i.options.libraries?.length ? line(t("Libraries"), `<bdi>${esc(i.options.libraries.map(libraryName).join(", "))}</bdi>`) : ""}
       ${line(t("Installed from"), i.source_url ? t("Store") : t("Added IPA"))}
       ${S.setup.enterprise.length ? line(t("Signed by"), i.signer ? esc(S.setup.enterprise.find((c) => c.serial === i.signer)?.team_name || "") : t("Apple ID")) : ""}
+      ${(S.accounts || []).length > 1 && !i.signer ? line(t("Apple ID"), `<bdi>${esc((S.accounts.find((a) => a.team === i.team) || {}).email || t("Not signed in."))}</bdi>`) : ""}
       ${identifierRow(ids.length ? ids : [i.bundle_id])}</div>
+    ${/sidestore/.test(i.kind) ? foot(t("The app itself may show an earlier date. This one is right: a refresh renews the profile, not the app.")) : ""}
+    ${appButtonRows(i)}
     ${lab("JIT")}<div class="card">${jitScriptRow(i.bundle_id, t(JIT_NAMES[i.jit_auto] || "Attach only"))}</div>
     <div class="card ics">
       ${memoryButton ? action("turnOnMemory(this.dataset.id)", "cpu", COLOURS.orange, t("Turn on Increased Memory Limit")) : ""}
+      ${i.ipa ? action("signAgain(this.dataset.id)", "refresh", COLOURS.blue, t("Sign again")) : ""}
       ${action("changeIcon(this.dataset.id)", "image", COLOURS.green, t("Change icon"))}
       ${i.custom_icon || i.options.icon ? action("changeApp(this.dataset.id, { icon: '' }, 'its own icon')", "refresh", COLOURS.grey, t("Use its own icon again")) : ""}
       ${lc ? action("act('lc_certificate',{bundle_id:this.dataset.id,name:this.dataset.name})", "cert", COLOURS.purple, t("Give it the certificate")) : ""}
@@ -323,6 +339,16 @@ function changeApp(id, change, what) {
       if (!r.ok || r.message !== "started") toast(r.message, !r.ok);
     } });
 }
+/** The whole app again from the IPA kept, for one that no longer opens though its profiles are new. */
+function signAgain(id) {
+  const i = installedOf(id);
+  if (!i) return;
+  ask({ title: t("Sign {0} again?", i.name), message: t("{0} is signed and installed again. Its data and App IDs stay.", i.name),
+    ok: "Sign again", run: async () => {
+      const r = await act("sign_again", { bundle_id: id, name: i.name });
+      if (!r.ok) toast(r.message, true);
+    } });
+}
 function turnOnMemory(id) { changeApp(id, { increased_memory: true }, "Increased Memory Limit"); }
 function changeIcon(id) { pickIcon((r) => changeApp(id, { icon: r.icon }, "the new icon")); }
 async function setChannel(id, channel) {
@@ -348,7 +374,8 @@ VIEWS.updates = (p) => {
         onclick="actShown('update_app',{bundle_id:this.dataset.id,name:this.dataset.name,offer:this.dataset.offer})">${t("Update")}</button></div>`);
   // BariStore as the other apps are (E21): the version the branch holds, the one it has.
   const self = S.self_update ? `<div class="li"><div class="icon"><img src="logo.png" alt="" class="fade ok"></div>
-      <div class="grow"><div class="b">BariStore</div>${versionChange(S.version, S.self_update)}</div>
+      <button class="grow plain" onclick="push({kind:'changes',next:true})"><div class="b">BariStore</div>
+        <div class="version-change small"><span class="ell">${ver(S.self_update)} · ${t("What's New")}</span>${chev()}</div></button>
       <button class="get" onclick="actShown('update')">${t("Update")}</button></div>` : "";
   const body = p.checking ? `<div class="empty"><div style="position:relative;height:40px"><span class="spin"></span></div>${t("Checking your sources…")}</div>`
     : rows || self || moduleUpdates().length ? `${ups.length + moduleUpdates().filter(x=>x.auto).length > 1 ? `<div class="btns" style="padding-top:4px;padding-bottom:14px"><button class="btn" onclick="updateEverything()">${ic("update")}${t("Update all")}</button></div>` : ""}
@@ -369,7 +396,7 @@ VIEWS.appids = (p) => {
   const ids = S.app_ids;
   if (!ids || !ids.list) {
     return pageHtml(t("App IDs"), `<div class="card"><div class="empty">${appIdsError
-      ? `${esc(tr(appIdsError))}<br><button class="textbtn" onclick="appIdsError='';loadAppIds(true)">${t("Try again")}</button>` : t("Loading your App IDs…")}</div></div>`);
+      ? `${esc(tr(appIdsError))}<br>${appIdsSignIn ? SIGN_IN_AGAIN() : `<button class="textbtn" onclick="appIdsError='';loadAppIds(true)">${t("Try again")}</button>`}` : t("Loading your App IDs…")}</div></div>`);
   }
   const rows = batched(ids.list.slice().sort((a, b) => a.expires - b.expires), p, (a) => `<button class="li tap" data-id="${esc(a.identifier)}" onclick="showIdentifiers([this.dataset.id])"><div class="grow">
       <div class="ell">${esc(a.title || a.name)}${a.note ? `<span class="tag" dir="auto">${esc(tr(a.note))}</span>` : ""}</div><div class="ell muted small" dir="auto">${esc(a.identifier)}</div></div>
@@ -378,7 +405,16 @@ VIEWS.appids = (p) => {
     <div class="card" style="margin-top:12px">${rows || `<div class="empty">${t("No App IDs yet.")}</div>`}</div>
     ${foot(t("Each app and each of its extensions needs one.") + (ids.free ? " " + t("They free up 7 days after they were made.") : ""))}`);
 };
-let appIdsError = "", appIdsLoading = false;
+let appIdsError = "", appIdsSignIn = false, appIdsLoading = false;
+/** An error only a new sign-in helps (`signin`), as the pages with its button say it. */
+const signInError = (r) => r.signin ? "The saved sign-in no longer works." : r.message;
+const SIGN_IN_AGAIN = () => `<button class="textbtn" onclick="actShown('reauthenticate')">${t("Sign in again")}</button>`;
+/** A task ended, and may have signed in again: what failed for the saved sign-in is asked for again. */
+function retrySignIn() {
+  if (appIdsError && appIdsSignIn) { appIdsError = ""; loadAppIds(true); }
+  const p = cur();
+  if (p?.kind === "certs" && p.signin) OPEN.certs(p);
+}
 /** The App IDs (My Apps, install pages): asked for when shown and not known yet. */
 async function loadAppIds(asked) {
   if (S.app_ids) appIdsError = "";
@@ -386,5 +422,5 @@ async function loadAppIds(asked) {
   appIdsLoading = true;
   const r = await act("app_ids");
   appIdsLoading = false;
-  if (!r.ok) { appIdsError = r.message || "Could not load the App IDs."; render(); }
+  if (!r.ok) { appIdsError = signInError(r) || "Could not load the App IDs."; appIdsSignIn = !!r.signin; render(); }
 }

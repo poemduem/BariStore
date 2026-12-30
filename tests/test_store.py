@@ -21,6 +21,8 @@ import time
 import unittest
 import urllib.parse
 import zipfile
+import zlib
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -152,7 +154,7 @@ class Store(unittest.TestCase):
             at, size = found[-2], found[-1]
             names = store.directory_names(data[at:at + size])
             self.assertEqual(len(names), 6)
-            self.assertEqual(bundle.extension_counts(names), (2, 1))
+            self.assertEqual(bundle.extension_counts(names), (2, 2))
             if not comment:
                 self.assertIsNone(store.zip_directory(data[:-1]))
 
@@ -213,8 +215,8 @@ class Store(unittest.TestCase):
                                      % len(ipa) + ipa)
 
         threading.Thread(target=serve, daemon=True).start()
-        old = store._client
-        store._client = http.Client(timeout=10, fresh=True)
+        old = dict(store._clients)
+        store._clients[False] = http.Client(timeout=10, fresh=True)
         try:
             v = lambda name, **kw: {"url": "http://127.0.0.1:%d/%s" % (port, name), "version": "1", "date": name,
                                     "size": kw.get("size", 0), "sha256": kw.get("sha256", "")}
@@ -232,7 +234,8 @@ class Store(unittest.TestCase):
                     store.download(v(name, **kw), lambda d, t: None)
                 self.assertFalse(os.path.exists(store.cache_path(v(name, **kw))))
         finally:
-            store._client = old
+            store._clients.clear()
+            store._clients.update(old)
             helpers.stop(listener)
 
     def test_baristores_own_source(self):
@@ -372,6 +375,83 @@ class Sources(unittest.TestCase):
         again = store.sources()
         self.assertEqual(store.listed_as(again, "https://mirror.example/one.json/")["url"], "https://a.example/one.json")
         self.assertEqual(again[0]["identifier"], "com.one.source")
+
+    def test_an_app_several_sources_list_keeps_what_each_says(self):
+        """One app, a version from each source; each version shows what its own source says (issue 146)."""
+        def app(name, version, description, icon, shots=(), **more):
+            return dict({"bundleIdentifier": "com.example.app", "name": name, "developerName": name + " team",
+                         "localizedDescription": description, "iconURL": icon, "screenshotURLs": list(shots),
+                         "versions": [{"version": version, "downloadURL": "https://dl.example/%s.ipa" % version}]}, **more)
+
+        docs = {"https://a.example/s.json": {"name": "A", "apps": [
+                    app("Tweak A", "1.0", "Alpha", "https://a.example/i.png", ["https://a.example/1.png"],
+                        category="social"),
+                    {"bundleIdentifier": "com.only.a", "name": "Only A", "downloadURL": "https://dl.example/o.ipa",
+                     "version": "1"}]},
+                "https://b.example/s.json": {"name": "B", "apps": [app("Tweak B", "2.0", "Beta", "https://b.example/i.png")]},
+                "https://c.example/s.json": {"name": "C", "apps": [app("Tweak C", "1.0", "Gamma", "")]}}
+        with Fetches(docs.get):
+            store.save_sources([store.source(u, u, n=k) for k, u in enumerate(docs)])
+            catalog = {a["key"]: a for a in store.refresh().catalog}
+        merged = catalog["com.example.app"]
+        # The app itself is still the first source's, as before.
+        self.assertEqual((merged["name"], merged["description"], merged["icon"]), ("Tweak A", "Alpha", "https://a.example/i.png"))
+        self.assertEqual(sorted(merged["by_source"]), ["https://b.example/s.json", "https://c.example/s.json"])
+        shown = {v["source"]: store.as_shown(merged, v) for v in merged["versions"]}
+        self.assertEqual({k: (f["name"], f["developer"], f["description"], f["icon"]) for k, f in shown.items()},
+                         {"A": ("Tweak A", "Tweak A team", "Alpha", "https://a.example/i.png"),
+                          "B": ("Tweak B", "Tweak B team", "Beta", "https://b.example/i.png"),
+                          "C": ("Tweak C", "Tweak C team", "Gamma", "https://a.example/i.png")})
+        # What a source does not give is the app's: A's screenshots and category for B's version.
+        self.assertEqual((shown["B"]["screenshots"], shown["B"]["category"]), (["https://a.example/1.png"], "social"))
+        # An app one source lists is as it was, with nothing more kept.
+        self.assertNotIn("by_source", catalog["com.only.a"])
+        self.assertEqual(store.as_shown(catalog["com.only.a"], catalog["com.only.a"]["versions"][0])["name"], "Only A")
+        # A catalog from 1.7.2 has none: each version shows the app's.
+        old = {k: x for k, x in merged.items() if k != "by_source"}
+        # A source whose own file is gone: what the catalog kept of it, not the first's.
+        read = store._from_old_catalog(store.source("https://b.example/s.json", "B"), [merged])["apps"][0]
+        self.assertEqual((read["name"], read["description"], len(read["versions"])), ("Tweak B", "Beta", 1))
+        self.assertNotIn("by_source", read)
+        self.assertEqual(store.as_shown(old, merged["versions"][1])["description"], "Alpha")
+
+    def test_a_source_names_its_icon(self):
+        """AltStore's `iconURL`, else ESign's `META.repoIcon`; an https address only."""
+        icon = "https://icons.example/s.png"
+        for given, wanted in (({"iconURL": icon}, icon), ({"META": {"repoIcon": icon}}, icon),
+                              ({"iconURL": "http://icons.example/s.png", "META": {"repoIcon": icon}}, icon),
+                              ({}, ""), ({"iconURL": 7}, ""), ({"iconURL": ["x"]}, ""), ({"META": "x"}, ""),
+                              ({"iconURL": "http://icons.example/s.png"}, ""), ({"iconURL": "data:image/png,x"}, ""),
+                              ({"iconURL": "https://icons.example/a b.png"}, "")):
+            self.assertEqual(store.source_icon(given), wanted, given)
+
+        url = "https://a.example/s.json"
+        answers = [dict(doc("A", "com.a"), iconURL=icon)]
+        # A list and a kept file from 1.7.2 have no icon: none until the source is read again, and no error.
+        store.save_sources([store.source(url, "A", n=0)])
+        store.keep({"url": url, "name": "A", "identifier": "", "apps": [], "news": [], "at": 0})
+        self.assertEqual(store.sources()[0]["icon"], "")
+        self.assertEqual(store.build().listed[0]["icon"], "")
+        with Fetches(lambda u: answers[0]):
+            listed = store.refresh().listed
+            self.assertEqual(listed[0]["icon"], icon)
+            self.assertEqual(store.sources()[0]["icon"], icon)
+            self.assertEqual(store.kept(url)["icon"], icon)
+            # A new icon replaces it; one taken away goes.
+            answers[0] = dict(doc("A", "com.a"), META={"repoIcon": "https://icons.example/new.png"})
+            self.assertEqual(store.refresh().listed[0]["icon"], "https://icons.example/new.png")
+            answers[0] = doc("A", "com.a")
+            self.assertEqual(store.refresh().listed[0]["icon"], "")
+            self.assertNotIn("icon", json.loads(store.state.read_text("sources.json"))[0])
+            # Added, imported or turned on again, a source has its icon at once.
+            answers[0] = dict(doc("B", "com.b"), iconURL=icon)
+            self.assertEqual(store.add("https://b.example/s.json")["icon"], icon)
+            store.set_off(url, True)
+            store.set_off(url, False, store.read_source(url))
+        self.assertEqual(store.sources()[0]["icon"], icon)
+        names, _ = store.import_batch([{"url": "https://c.example/s.json", "name": "C", "identifier": "",
+                                        "icon": icon, "apps": [], "news": [], "at": 0}])
+        self.assertEqual((names, store.sources()[-1]["icon"]), (["C"], icon))
 
     def test_sources_that_do_not_answer_keep_their_cached_versions(self):
         def version(src, number):
@@ -585,11 +665,15 @@ class Install(unittest.TestCase):
             install.livecontainer_group("T1")
         install.save_installed([install.Installed(bundle_id="com.kdt.livecontainer.T1", kind=install.LIVECONTAINER)])
         self.assertEqual(install.livecontainer_group("T1"), "group.com.kdt.livecontainer.T1")
-        self.assertEqual(install.group_for("com.kdt.livecontainer", "T1", _NoSideStore()),
-                         install.livecontainer_group("T1"))
+        self.assertEqual(install.groups_for("com.kdt.livecontainer", "T1", _Signed()),
+                         [install.livecontainer_group("T1")])
         install.save_installed([install.Installed(bundle_id="com.kdt.livecontainer.T1",
                                                   kind=install.LIVECONTAINER_SIDESTORE)])
         self.assertEqual(install.livecontainer_group("T1"), "group.com.SideStore.SideStore.T1")
+        # LiveContainer + SideStore came with both stores' (issue 156): the one its apps are in stays first.
+        with patch.object(install, "has_sidestore_framework", return_value=True):
+            self.assertEqual(install.groups_for("com.kdt.livecontainer", "T1", _Signed()),
+                             ["group.com.SideStore.SideStore.T1", "group.com.rileytestut.AltStore.T1"])
         install.save_installed([])
 
     def test_kinds_of_old_entries(self):
@@ -614,11 +698,11 @@ class FakePortal:
     def __init__(self, cert):
         self.cert, self.added, self.profiles, self.memory, self.groups = cert, [], [], set(), {}
 
-    def group_id(self, team, group):
-        return "grp-" + group
+    def group_ids(self, team, groups):
+        return {g: "grp-" + g for g in groups if "refused" not in g}
 
-    def assign_group(self, team, app, group_id):
-        self.groups[app.identifier] = group_id[4:]
+    def assign_groups(self, team, app, group_ids):
+        self.groups[app.identifier] = [i[4:] for i in group_ids]
         return True
 
     def add_app_id(self, team, identifier, name):
@@ -628,17 +712,112 @@ class FakePortal:
     def add_increased_memory(self, team, app):
         self.memory.add(app.identifier)
 
-    def profile(self, team, app):
+    def profile(self, team, app, watch=False):
         self.profiles.append(app.identifier)
         ents = {"application-identifier": "%s.%s" % (team, app.identifier), "keychain-access-groups": [team + ".*"],
                 "get-task-allow": True, "com.apple.developer.team-identifier": team}
         if app.identifier in self.memory:
             ents[install.INCREASED_MEMORY] = True
         if app.identifier in self.groups:
-            ents[bundle.APP_GROUPS] = [self.groups[app.identifier]]
+            ents[bundle.APP_GROUPS] = self.groups[app.identifier]
         d = {"AppIDName": app.name, "Entitlements": ents, "DeveloperCertificates": [self.cert],
              "ExpirationDate": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)}
         return b"\x30\x80" + plistlib.dumps(d) + b"\x00\x00"
+
+
+def bundle_of(folder):
+    return type("Bundle", (), {"dir": folder})()
+
+
+class WatchApp(unittest.TestCase):
+    """An app with an Apple Watch app: the paired watches are registered before the watch app's profile is asked for,
+    as one for watchOS. Without a watch, or a watch app, all is as for any extension."""
+    MAIN, WATCH = "Payload/A.app", "Payload/A.app/Watch/W.app"
+
+    def sign(self, dirs, session="session", watches=("W-1",), error=None, main_profile=False, wanted=True, bare=False):
+        ident, _, _ = helpers.identity()
+        cert = type("Cert", (), {"der": ident.leaf, "key": ident.key, "serial": "5E21A1", "machine_id": ""})()
+        path, files = os.path.join(helpers.scratch("watch-app"), "a.ipa"), []
+        for d in dirs:
+            info = {"CFBundleIdentifier": "com.a" + (".watch" if d == self.WATCH else ""), "CFBundleExecutable": "E"}
+            files += [(d + "/Info.plist", plistlib.dumps(info), 0o644), (d + "/E", helpers.macho(0x8000), 0o755)]
+        helpers.make_ipa(path, files)
+        calls = []
+
+        class Portal(FakePortal):
+            def ensure_device(self, team, udid, name, watch=False):
+                calls.append(("device", udid, watch))
+                if error:
+                    raise error
+                return True
+
+            def profile(self, team, app, watch=False):
+                calls.append(("profile", app.identifier, watch))
+                return super().profile(team, app)
+        ctx = install.Context(None, None, portal.Team("TEAMID1234", "Team", "Individual", True), "UDID", "Device",
+                              session, lambda *a: "Cancel")
+        with patch.object(install.portal_mod, "Portal", lambda *a: Portal(cert.der)), \
+                patch.object(install, "chain_for", lambda leaf: []), \
+                patch.object(install.services, "paired_watches", return_value=list(watches)) as asked:
+            got = install.prepare_and_sign(ctx, [install.Shared(cert, [], [])], path,
+                                           install.Options(main_profile=main_profile, watch_app=wanted,
+                                                           remove_extensions=bare),
+                                           lambda s: None, lambda s, p: None)
+        return got, calls, asked.call_count
+
+    def test_the_watch_is_registered_first(self):
+        widget = self.MAIN + "/PlugIns/P.appex"
+        for dirs, main_profile in (([self.MAIN, self.WATCH], False), ([self.MAIN, widget, self.WATCH], True)):
+            got, calls, _ = self.sign(dirs, main_profile=main_profile)
+            self.assertEqual(calls[0], ("device", "W-1", True))
+            self.assertEqual(sorted(calls[1:]), [("profile", "com.a.TEAMID1234", False),
+                                                 ("profile", "com.a.TEAMID1234.watch", True)])
+            self.assertEqual(got.ids[self.WATCH], "com.a.TEAMID1234.watch")
+            self.assertTrue(got.for_watch)
+            with zipfile.ZipFile(got.path) as z:
+                profile = bundle.profile_plist(z.read(self.WATCH + "/embedded.mobileprovision"))
+            self.assertEqual(profile["Entitlements"]["application-identifier"], "TEAMID1234.com.a.TEAMID1234.watch")
+
+    def test_no_watch_app_asks_nothing(self):
+        got, calls, asked = self.sign([self.MAIN])
+        self.assertEqual((got.for_watch, calls, asked), (None, [("profile", "com.a.TEAMID1234", False)], 0))
+
+    def test_no_watch_takes_no_app_id(self):
+        for more in ({"watches": ()}, {"session": ["com.b"]}):
+            got, calls, _ = self.sign([self.MAIN, self.WATCH], main_profile=True, **more)
+            self.assertEqual((got.for_watch, calls), (False, [("profile", "com.a.TEAMID1234", False)]))
+
+    def test_only_when_asked_for(self):
+        """Without Install on Apple Watch an app with a watch app takes no App ID more, and no watch is looked for."""
+        got, calls, asked = self.sign([self.MAIN, self.WATCH], main_profile=True, wanted=False)
+        self.assertEqual((got.for_watch, calls, asked), (None, [("profile", "com.a.TEAMID1234", False)], 0))
+        self.assertTrue(install.Options.of(install.Options(watch_app=True).json()).watch_app)
+        self.assertNotIn("watch_app", install.Options().json())
+
+    def test_beside_the_other_options(self):
+        """Use main profile keeps the other extensions on one App ID; Remove extensions takes the watch app out, and
+        nothing is said or asked about a watch then."""
+        widget = self.MAIN + "/PlugIns/P.appex"
+        main, watch = ("profile", "com.a.TEAMID1234", False), ("profile", "com.a.TEAMID1234.watch", True)
+        for main_profile, profiles in ((True, 2), (False, 3)):
+            got, calls, _ = self.sign([self.MAIN, widget, self.WATCH], main_profile=main_profile)
+            asked = [c for c in calls if c[0] == "profile"]
+            self.assertEqual((len(asked), main in asked, watch in asked), (profiles, True, True))
+        for main_profile in (True, False):
+            got, calls, asked = self.sign([self.MAIN, widget, self.WATCH], main_profile=main_profile, bare=True)
+            self.assertEqual((got.for_watch, calls, asked), (None, [main], 0))
+
+    def test_too_few_app_ids_names_the_watch(self):
+        own = [bundle_of(self.MAIN), bundle_of(self.WATCH)]
+        self.assertEqual(install.fewer(own, install.Options(watch_app=True, main_profile=True)),
+                         " Install on Apple Watch needs more of them.")
+        self.assertEqual(install.fewer(own, install.Options()), " Use main profile needs only one.")
+        self.assertEqual(install.fewer(own[:1], install.Options()), "")
+
+    def test_a_watch_that_cannot_be_registered(self):
+        got, calls, _ = self.sign([self.MAIN, self.WATCH], error=portal.PortalError("full", 35))
+        self.assertTrue(got.size)
+        self.assertIn(("profile", "com.a.TEAMID1234.watch", True), calls)
 
 
 class MainProfile(unittest.TestCase):
@@ -666,7 +845,7 @@ class MainProfile(unittest.TestCase):
     def setUp(self):
         self.portal = FakePortal(self.cert.der)
         saved = install.portal_mod.Portal, install.chain_for
-        install.portal_mod.Portal = lambda gs, account: self.portal
+        install.portal_mod.Portal = lambda gs, account, tv=False: self.portal
         install.chain_for = lambda leaf_info: []   # a self-signed certificate: no Apple chain
         self.addCleanup(lambda: (setattr(install.portal_mod, "Portal", saved[0]),
                                  setattr(install, "chain_for", saved[1])))
@@ -677,18 +856,21 @@ class MainProfile(unittest.TestCase):
         holder = [install.Shared(self.cert, list(existing), list(on_device))]
         return install.prepare_and_sign(ctx, holder, self.ipa, opts, lambda s: None, lambda s, p: None)
 
-    def test_an_app_keeps_its_own_group(self):
-        """An app that came signed with app groups gets the first under this
-        team, as AltStore and SideStore give it: iSH and LinPad find their
-        container by the group in their own entitlements."""
+    def test_an_app_keeps_its_own_groups(self):
+        """An app that came signed with app groups gets them all under this
+        team, as AltStore and SideStore give them (issue 156), without one
+        Apple refuses: iSH and LinPad find their container by the group in
+        their own entitlements."""
         ident = helpers.identity()[0]
         came = lambda groups: codesign.sign_macho(helpers.macho(0x8000), codesign.Target(
             "x", {bundle.APP_GROUPS: groups}), ident)
         info = lambda id_, exe: plistlib.dumps({"CFBundleIdentifier": id_, "CFBundleExecutable": exe,
                                                 "CFBundleShortVersionString": "1.0"})
         for groups, wanted in ((["group.com.valentinneagu.ish.arm64", "group.b"],
-                                "group.com.valentinneagu.ish.arm64." + self.TEAM),
-                               (["x", "group.b." + self.TEAM], "group.b." + self.TEAM), (["x", "group."], None)):
+                                ["group.com.valentinneagu.ish.arm64." + self.TEAM, "group.b." + self.TEAM]),
+                               (["x", "group.b." + self.TEAM, "group.b"], ["group.b." + self.TEAM]),
+                               (["group.refused", "group.b"], ["group.b." + self.TEAM]),
+                               (["group.refused"], None), (["x", "group."], None)):
             self.portal = FakePortal(self.cert.der)
             d = helpers.scratch("groups")
             self.addCleanup(helpers.rmtree, d)
@@ -703,9 +885,8 @@ class MainProfile(unittest.TestCase):
             with zipfile.ZipFile(prepared.path) as z:
                 for d, exe in ((self.MAIN, "A"), (self.WIDGET, "W")):
                     ents = plistlib.loads(helpers.blob_at(z.read(d + "/" + exe), 5)[8:])
-                    self.assertEqual(ents.get(bundle.APP_GROUPS), [wanted] if wanted else None, d)
-                    self.assertEqual(plistlib.loads(z.read(d + "/Info.plist")).get("ALTAppGroups"),
-                                     [wanted] if wanted else None, d)
+                    self.assertEqual(ents.get(bundle.APP_GROUPS), wanted, d)
+                    self.assertEqual(plistlib.loads(z.read(d + "/Info.plist")).get("ALTAppGroups"), wanted, d)
 
     def test_one_app_id_signs_the_extensions(self):
         prepared = self.sign(install.Options(increased_memory=True, main_profile=True))
@@ -724,6 +905,25 @@ class MainProfile(unittest.TestCase):
                 self.assertEqual(ents["com.apple.developer.team-identifier"], self.TEAM)
                 # Increased Memory Limit is the app's: its extensions do not ask for it.
                 self.assertEqual(install.INCREASED_MEMORY in ents, d == self.MAIN, d)
+
+    def test_more_memory_for_the_extension_that_runs_apps(self):
+        """An extension with an App ID of its own that came signed with a memory entitlement (LiveContainer's LiveProcess)
+        gets it as the app does; another does not, nor does any while the option is off (issue 140)."""
+        ident = helpers.identity()[0]
+        came = codesign.sign_macho(helpers.macho(0x8000), codesign.Target("x", {install.INCREASED_MEMORY: True}), ident)
+        with zipfile.ZipFile(self.ipa) as z:
+            files = [(n, came if n == self.SHARE + "/S" else z.read(n), 0o755) for n in z.namelist()]
+        d = helpers.scratch("more-memory")
+        self.addCleanup(helpers.rmtree, d)
+        self.ipa = os.path.join(d, "a.ipa")
+        helpers.make_ipa(self.ipa, files)
+        main = "com.a." + self.TEAM
+        for opts, wanted in ((install.Options(increased_memory=True), {main, main + ".share"}),
+                             (install.Options(increased_memory=True, main_profile=True), {main}),
+                             (install.Options(), set())):
+            self.portal = FakePortal(self.cert.der)
+            self.sign(opts)
+            self.assertEqual(self.portal.memory, wanted)
 
     def test_an_app_id_for_each_without_it(self):
         prepared = self.sign(install.Options())
@@ -761,12 +961,12 @@ class MainProfile(unittest.TestCase):
         services.install_profile = lambda session, profile: sent.append(profile)
         self.addCleanup(setattr, services, "install_profile", saved)
         sh = install.Shared(self.cert, [portal.AppId("id", main, "A", {}, 1)], [main])
-        out = install.install_profiles(lambda: None, install.fetch_profiles(self.portal, self.TEAM, [e], sh, lambda s: None), lambda s: None)
+        out = install.install_profiles(lambda: None, install.fetch_profiles(self.portal, self.TEAM, [e], sh, lambda s: None), lambda s: None, self.TEAM)
         self.assertEqual(out[0][0], "ok")
         self.assertEqual((self.portal.profiles, len(sent)), ([main], 1))
         # Without it each extension's App ID is wanted: one gone needs the full refresh.
         e.options = install.Options()
-        self.assertEqual(install.install_profiles(lambda: None, install.fetch_profiles(self.portal, self.TEAM, [e], sh, lambda s: None), lambda s: None)[0][0], "full")
+        self.assertEqual(install.install_profiles(lambda: None, install.fetch_profiles(self.portal, self.TEAM, [e], sh, lambda s: None), lambda s: None, self.TEAM)[0][0], "full")
 
     def test_expired_local_app_without_ipa(self):
         from unittest.mock import patch
@@ -776,14 +976,46 @@ class MainProfile(unittest.TestCase):
         sh = install.Shared(self.cert, [portal.AppId("id", main, "A", {}, 1)], [main])
         def refresh():
             fetched = install.fetch_profiles(self.portal, self.TEAM, [entry], sh, lambda s: None)
-            return install.install_profiles(lambda: None, fetched, lambda s: None)[0]
+            return install.install_profiles(lambda: None, fetched, lambda s: None, self.TEAM)[0]
         with patch.object(services, "install_profile") as send:
             self.assertEqual(refresh()[0], "ok")
             send.assert_called_once()
             sh.app_ids.clear()
             self.assertEqual(refresh()[2], install.APP_ID_EXPIRED)
             with self.assertRaisesRegex(app_mod.TaskError, "Add IPA"):
-                app_mod.App().resign(None, entry)
+                app_mod.App().resign(app_mod.Job(None, None, None, "", ""), entry)
+
+    def test_the_app_on_the_device_is_looked_at_first(self):
+        """Issue 127: new profiles do nothing for an app another tool installed again, or that is signed with what
+        they do not have. What the device does not say, or cannot be signed again, stops no refresh."""
+        from unittest.mock import patch
+        main = "com.a." + self.TEAM
+        sh = install.Shared(self.cert, [portal.AppId("id", main, "A", {}, 1)], [main])
+        group = {bundle.APP_GROUPS: ["group.x"]}
+        vpn = {"com.apple.developer.networking.vpn.api": ["allow-vpn"]}
+        there = dict(CFBundleIdentifier=main, CFBundleShortVersionString="1", CFBundleVersion="2", Path="/here")
+        full = lambda why: ("full", why)
+        for name, app, kept, again, said in (
+                ("as BariStore left it", {}, True, True, "ok"), ("no folder known", {"Path": None}, True, True, "ok"),
+                ("another tool's", {"Path": "/there"}, True, True, full(install.REPLACED)),
+                ("another tool's, no IPA", {"Path": "/there"}, False, True, "ok"),
+                ("another tool's, Apple out of reach", {"Path": "/there"}, True, False, "ok"),
+                ("another tool's other version", {"Path": "/there", "CFBundleVersion": "3"}, True, True, "ok"),
+                ("a group", {"Entitlements": group}, True, True, full(install.INVALID)),
+                ("a capability", {"Entitlements": vpn}, False, True, full(install.INVALID)),
+                ("nothing more", {"Entitlements": {"get-task-allow": True, "keychain-access-groups": ["x"]}}, True, True, "ok"),
+                ("not listed", None, True, True, "ok")):
+            entry = install.Installed(bundle_id=main, team=self.TEAM, cert_serial=self.cert.serial, path="/here",
+                                      ipa_path=__file__ if kept else "", ipa_version="1", ipa_build="2")
+            fetched = install.fetch_profiles(self.portal, self.TEAM, [entry], sh, lambda s: None)
+            with self.subTest(name), patch.object(services, "install_profile") as send, \
+                    patch.object(services, "installed_apps", return_value=[] if app is None else [dict(there, **app)]):
+                out = install.install_profiles(lambda: None, fetched, lambda s: None, self.TEAM, [entry], again)[0]
+                self.assertEqual("ok" if out[0] == "ok" else (out[0], out[2]), said)
+                self.assertEqual(send.call_count, 1 if said == "ok" else 0)
+        with patch.object(services, "install_profile"), \
+                patch.object(services, "installed_apps", side_effect=services.ServiceError("no")):
+            self.assertEqual(install.install_profiles(lambda: None, fetched, lambda s: None, self.TEAM, [entry])[0][0], "ok")
 
     def test_restore_local_id_without_ipa(self):
         from unittest.mock import patch
@@ -795,22 +1027,26 @@ class MainProfile(unittest.TestCase):
         sh = install.Shared(self.cert, [], [main])
         def refresh():
             fetched = install.fetch_profiles(self.portal, self.TEAM, [entry], sh, lambda s: None)
-            return install.install_profiles(lambda: None, fetched, lambda s: None)[0]
+            return install.install_profiles(lambda: None, fetched, lambda s: None, self.TEAM)[0]
         with patch.object(services, "install_profile") as send:
             self.assertEqual(refresh()[0], "ok")
             self.assertEqual(self.portal.added, [main])
-            self.assertEqual(self.portal.groups, {main: group})
+            self.assertEqual(self.portal.groups, {main: [group]})
+            # One of its groups gone from the App ID: given again beside the one it still has.
+            entry.profile_groups = {main: [group, "group.b"]}
+            self.assertEqual(refresh()[0], "ok")
+            self.assertEqual(self.portal.groups, {main: [group, "group.b"]})
             self.assertIn(main, self.portal.memory)
             self.assertEqual(refresh()[0], "ok")
             self.assertEqual(self.portal.added, [main])
             sh.app_ids.clear()
             entry.cert_serial = "revoked"
             self.assertEqual(refresh()[2], install.ANOTHER_CERTIFICATE)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_count, 3)
             entry.cert_serial = self.cert.serial
             with patch.object(self.portal, "add_app_id", side_effect=portal.PortalError("limit")):
                 self.assertEqual(refresh()[2], install.APP_ID_EXPIRED)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_count, 3)
 
     def test_asked_when_ios_refuses_it(self):
         main = "com.a." + self.TEAM
@@ -852,16 +1088,17 @@ class MainProfile(unittest.TestCase):
 
         def prepare(job_, ipa, opts, reuse, e, new):
             tries.append((opts.main_profile, e.bundle_id, new))
-            return len(tries)
+            return app_mod.Ready(e, None, opts, new, None)
 
         def put(job_, ready):
-            if ready == 1:
+            if len(tries) == 1:
                 fresh.bundle_id, fresh.ids = main, {self.MAIN: main, self.WIDGET: main + ".widget"}
                 raise refused
             return "A is installed."
 
         fresh = install.Installed(name="A")
         me = type("Store", (), {"_prepare": staticmethod(prepare), "_put": staticmethod(put),
+                                "install_ready": app_mod.App.install_ready,
                                 "beside_refused": staticmethod(lambda *a: None), "main_profile_refused": staticmethod(
             lambda job_, error, opts, e: app_mod.App.main_profile_refused(store(lambda o: o[0]), job_, error, opts,
                                                                           e))})()
@@ -869,9 +1106,12 @@ class MainProfile(unittest.TestCase):
                          "A is installed.")
         self.assertEqual(tries, [(True, "", True), (False, main, True)])
 
-class _NoSideStore:
-    """An IPA without SideStore's framework, for group_for."""
+class _Signed:
+    """LiveContainer's IPA as it comes signed, without SideStore's framework, for groups_for."""
     files = {}
+
+    def signed_app_groups(self):
+        return ["group.com.rileytestut.AltStore", "group.com.SideStore.SideStore"]
 
 
 class Labels(unittest.TestCase):
@@ -1066,6 +1306,79 @@ class Portal(unittest.TestCase):
         finally:
             portal.time.sleep = saved
 
+    def test_more_memory_is_one_request(self):
+        """Increased Memory Limit alone took Extended Virtual Addressing off an App ID that had it (issue 140): both are
+        named at once, and the first alone only where Apple refuses the other (a free team)."""
+        sent, answers = [], []
+
+        class Http:
+            def patch(self, url, headers, body):
+                sent.append([c["relationships"]["capability"]["data"]["id"] for c in
+                             json.loads(body)["data"]["relationships"]["bundleIdCapabilities"]["data"]])
+                status = answers.pop(0)
+                return type("R", (), {"status": status, "ok": status < 300, "read": lambda self: b"no"})()
+
+        p = portal.Portal(type("Gs", (), {"http": Http()})(), None)
+        p._headers = dict
+        app = portal.AppId("1", "com.a.T", "A", {}, 0)
+        both = ["INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING"]
+        for given, asked in (([200], [both]), ([403, 200], [both, both[:1]])):
+            answers[:], sent[:] = given, []
+            p.add_increased_memory("T", app)
+            self.assertEqual(sent, asked)
+        answers[:] = [403, 409]
+        with self.assertRaisesRegex(portal.PortalError, "HTTP 409"):
+            p.add_increased_memory("T", app)
+
+    def test_an_apple_tv_is_asked_for_as_one(self):
+        """What registers a device and makes a profile names tvOS; the list of devices holds every kind."""
+        sent = {}
+
+        class Gs:
+            class http:
+                def post(url, headers, body):
+                    sent[url.split("/ios/")[1].split(".")[0]] = plistlib.loads(body).get("subPlatform")
+                    return type("Reply", (), {"status": 200, "read": lambda _: plistlib.dumps(
+                        {"resultCode": 0, "devices": [], "provisioningProfile": {"encodedProfile": b"p"}})})()
+
+            def portal_headers(self):
+                return type("H", (), {"pairs": lambda self: []})()
+
+            def base_headers(self, json):
+                return {}
+        account = type("A", (), {"xcode_token": "t", "adsid": "d"})()
+        for tv, said in ((True, "tvOS"), (False, None)):
+            p = portal.Portal(Gs(), account, tv)
+            p.ensure_device("T", "UDID", "Living Room")
+            p.profile("T", portal.to_app_id({"appIdId": "1", "identifier": "a.b"}))
+            self.assertEqual(sent, {"listDevices": None, "addDevice": said, "downloadTeamProvisioningProfile": said})
+
+    def test_an_apple_watch_is_asked_for_as_one(self):
+        """The iOS service, told watchOS: a watch is registered once, and its app's profile names it."""
+        sent, known = [], []
+
+        class Gs:
+            class http:
+                def post(url, headers, body):
+                    body = plistlib.loads(body)
+                    sent.append((url.split("/ios/")[1].split(".")[0], body.get("DTDK_Platform"), body.get("subPlatform")))
+                    if "deviceNumber" in body:
+                        known.append({"deviceNumber": body["deviceNumber"]})
+                    return type("Reply", (), {"status": 200, "read": lambda _: plistlib.dumps(
+                        {"resultCode": 0, "devices": known, "provisioningProfile": {"encodedProfile": b"p"}})})()
+
+            def portal_headers(self):
+                return type("H", (), {"pairs": lambda self: []})()
+
+            def base_headers(self, json):
+                return {}
+        p = portal.Portal(Gs(), type("A", (), {"xcode_token": "t", "adsid": "d"})())
+        self.assertTrue(p.ensure_device("T", "0000-WATCH", "Watch", watch=True))
+        self.assertFalse(p.ensure_device("T", "0000-watch", "Watch", watch=True))
+        p.profile("T", portal.to_app_id({"appIdId": "1", "identifier": "a.b"}), watch=True)
+        self.assertEqual(sent, [(e, "watchos", None) for e in (
+            "listDevices", "addDevice", "listDevices", "downloadTeamProvisioningProfile")])
+
     def test_names_are_cleaned(self):
         self.assertEqual(portal.clean_name("LiveContainer+SideStore"), "LiveContainer SideStore")
         self.assertEqual(portal.clean_name("!!!"), "BariStore App")
@@ -1181,17 +1494,363 @@ class Small(unittest.TestCase):
         c = http.Client(timeout=10)
         self.assertEqual(c.get("http://127.0.0.1:%d/a" % port).text(), "1")
         for _ in range(50):
-            if len(accepted) == 1 and http._dropped(c._idle[("http", "127.0.0.1", port)][0][0]):
+            if len(accepted) == 1 and http._dropped(c._idle[("http", "127.0.0.1", port, None)][0][0]):
                 break
             time.sleep(0.05)
-        self.assertTrue(http._dropped(c._idle[("http", "127.0.0.1", port)][0][0]))
+        self.assertTrue(http._dropped(c._idle[("http", "127.0.0.1", port, None)][0][0]))
         self.assertEqual(c.get("http://127.0.0.1:%d/b" % port).text(), "2")
-        self.assertFalse(http._dropped(c._idle[("http", "127.0.0.1", port)][0][0]))
+        self.assertFalse(http._dropped(c._idle[("http", "127.0.0.1", port, None)][0][0]))
         helpers.done(c)
         done.set()
         t.join(5)
         listener.close()
 
+
+
+class Http(unittest.TestCase):
+    """What the client does with answers and proxies that are not as they should be."""
+
+    def server(self, *answers):
+        """Its port and the heads it is sent; each connection gets the next answer, then its end."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        heads = []
+
+        def serve():
+            for answer in answers:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as f:
+                    head = b""
+                    while not head.endswith(b"\r\n\r\n"):
+                        head += f.readline()
+                    heads.append(head.decode())
+                    conn.sendall(answer)
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1], heads
+
+    def test_an_answer_cut_short_is_no_answer(self):
+        import gzip
+        # No more of an answer than asked for is unpacked, however small it was sent.
+        bomb = gzip.compress(bytes(50 << 20))
+        r = http.Response.__new__(http.Response)
+        r.raw = type("Raw", (), {"read1": lambda s, n, d=io.BytesIO(bomb): d.read(n), "length": 0, "will_close": True,
+                                 "close": lambda s: None})()
+        r._conn, r._release, r._done, r._inflating = None, None, False, False
+        r._inflate = zlib.decompressobj(47)
+        self.assertLessEqual(len(r.read(3 << 20)), 4 << 20)
+        whole = 0
+        while piece := r.chunk():
+            whole += len(piece)
+        self.assertEqual(whole, 47 << 20)
+        packed = gzip.compress(b"x" * 1000)
+        cut = (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",
+               b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + packed[:-9])
+        port, _ = self.server(*cut, b"HTTP/1.1 200 OK\r\n\r\nwhole")
+        c = http.Client(timeout=5)
+        for _ in cut:
+            with self.assertRaisesRegex(http.HttpError, "broke off"):
+                c.get("http://127.0.0.1:%d/" % port).read()
+        self.assertEqual(c.get("http://127.0.0.1:%d/" % port).read(), b"whole", "no length: the end is the end")
+
+    def test_addresses(self):
+        port, heads = self.server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: /\xc4\xb1 b\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: https://host:99999/\r\nContent-Length: 0\r\n\r\n")
+        c, at = http.Client(timeout=5, fresh=True), "http://127.0.0.1:%d" % port
+        c.get(at + "/My App-ı%20.ipa?a=b&c").read()
+        c.get(at + "/moved").read()
+        self.assertEqual([h.split()[1] for h in heads], ["/My%20App-%C4%B1%20.ipa?a=b&c", "/moved", "/%C4%B1%20b"])
+        for url in (at + "/bad", "https://host:99999/", "https://[bad", "https://host:8a/x"):
+            with self.assertRaisesRegex(http.HttpError, "not a web address"):
+                c.get(url)
+
+    def test_one_bad_address_does_not_stop_the_others(self):
+        from unittest.mock import patch
+        self.addCleanup(store.save_sources, store.sources())
+        store.save_sources([store.source("https://[bad/a.json", "Bad")])
+        with patch.object(store, "client", lambda: http.Client(timeout=5)):
+            store.refresh()
+        self.assertEqual([s["error"] for s in store.with_errors(store.sources())], ["It could not be reached."])
+
+    def test_a_proxy(self):
+        from unittest.mock import patch
+        self.assertEqual(http.proxy_address("192.168.1.5:7890"), ("http", "192.168.1.5", 7890, None, None))
+        self.assertEqual(http.proxy_address("http://me:p%40ss@host.example:1/"), ("http", "host.example", 1, "me", "p@ss"))
+        self.assertEqual(http.proxy_address("socks5h://[::1]"), ("socks5", "::1", 1080, None, None))
+        for bad in ("socks4://127.0.0.1:1", "https://host:1", "host:port", "http://", "a b:1", "host:1/path",
+                    "socks5://%s:x@host" % ("u" * 256)):
+            with self.assertRaises(ValueError):
+                http.proxy_address(bad)
+        self.addCleanup(state.save_settings, {"proxy": "", "proxy_on": False})
+        port, heads = self.server(*[b"HTTP/1.1 407 No\r\n\r\n"] * 2)
+        with patch.dict(os.environ, {"https_proxy": "http://127.0.0.1:1"}):
+            state.save_settings({"proxy": "me:pw@127.0.0.1:%d" % port, "proxy_on": True})     # before the environment's
+            with self.assertRaisesRegex(http.ProxyError, "it refused: HTTP/1.1 407") as e:
+                http.Client(timeout=5).get("https://source.example/")
+            with self.assertRaisesRegex(http.ProxyError, "it refused"):
+                http.websocket("wss://source.example/", 5)
+            self.assertEqual(store.why(e.exception), http.PROXY_USER)
+            for head in heads:
+                self.assertTrue(head.startswith("CONNECT source.example:443 "))
+                self.assertIn("Proxy-Authorization: Basic bWU6cHc=\r\n", head)
+            self.assertIsNone(http.proxy_for("http", "127.0.0.1"), "the running store is asked straight")
+            state.save_settings({"proxy_on": False})
+            self.assertEqual(http.proxy_for("https", "source.example"), ("http", "127.0.0.1", 1, None, None))
+        with patch.dict(os.environ, {"all_proxy": "socks5://127.0.0.1:2"}):
+            self.assertEqual(http.proxy_for("https", "source.example"), ("socks5", "127.0.0.1", 2, None, None))
+
+    def test_through_a_proxy(self):
+        """A whole request through each kind, the server's name left to the proxy; a SOCKS5 one with a password."""
+        self.addCleanup(state.save_settings, {"proxy": "", "proxy_on": False})
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        asked = []
+
+        def serve():
+            for kind in ("http", "socks", "socks+password", "socks refused"):
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as f:
+                    head = lambda: b"".join(iter(f.readline, b"\r\n"))
+                    if kind == "http":
+                        asked.append(head().split(b"\r\n")[0])
+                        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    else:
+                        asked.append(f.read(2 + f.peek(2)[1]))
+                        if kind == "socks+password":
+                            conn.sendall(b"\5\2")
+                            asked.append(f.read(len(b"\1\2me\3p:w")))
+                            conn.sendall(b"\1\0")
+                        else:
+                            conn.sendall(b"\5\0")
+                        asked.append(f.read(5 + len("source.example") + 2))
+                        if kind == "socks refused":
+                            conn.sendall(b"\5\4\0\1" + bytes(6))
+                            continue
+                        conn.sendall(b"\5\0\0\3\3abc" + bytes(2))
+                    asked.append(head().split(b"\r\n")[0])
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+        threading.Thread(target=serve, daemon=True).start()
+        at, c = "127.0.0.1:%d" % listener.getsockname()[1], http.Client(timeout=5)
+        to, get = b"\5\1\0\3\x0esource.example\0\x50", b"GET /a HTTP/1.1"
+        for proxy in (at, "socks5://" + at, "socks5://me:p%3Aw@" + at):
+            state.save_settings({"proxy": proxy, "proxy_on": True})
+            self.assertEqual(c.get("http://source.example/a").read(), b"hi")
+        with self.assertRaisesRegex(http.HttpError, "it refused: host unreachable"):
+            c.get("http://source.example/a")
+        self.assertEqual(asked, [b"CONNECT source.example:80 HTTP/1.1", get, b"\5\1\0", to, get,
+                                 b"\5\2\0\2", b"\1\2me\3p:w", to, get, b"\5\2\0\2", to])
+
+    def test_set_in_options(self):
+        from unittest.mock import patch
+        a = app_mod.App()
+        a.refresh_catalog = lambda: None
+        self.addCleanup(state.save_settings, {"proxy": "", "proxy_on": False})
+        kept = lambda: (state.settings()["proxy"], state.settings()["proxy_on"])
+        invalid = "Enter an HTTP or SOCKS5 proxy"
+        with patch.object(http, "try_proxy", return_value=[True, True]) as tried:
+            self.assertEqual(a.set_proxy("http", " 10.0.0.2:8080 ", "", ""), "The proxy is connected.")
+            tried.assert_called_once_with("http://10.0.0.2:8080")
+            self.assertEqual(kept(), ("http://10.0.0.2:8080", True))
+            a.set_proxy("socks5", "10.0.0.2:1080", "me", "p:w@")
+            self.assertEqual(kept()[0], "socks5://me:p%3Aw%40@10.0.0.2:1080")
+            self.assertEqual(a.snapshot()["settings"]["proxy"],
+                             {"on": True, "kind": "socks5", "server": "10.0.0.2:1080", "user": "me"})
+            a.set_proxy("http", "socks5://you:pw@[fd00::1]:9", "", "")  # a whole address
+            self.assertEqual(kept()[0], "socks5://you:pw@[fd00::1]:9")
+            for bad in ("", "12345678", "10.0.0.2", "https://10.0.0.2:8080", "10.0.0.2:x"):
+                with self.assertRaisesRegex(app_mod.TaskError, invalid):
+                    a.set_proxy("http", bad, "", "")
+            a.turn_proxy(False)
+            self.assertEqual(kept(), ("socks5://you:pw@[fd00::1]:9", False))
+            self.assertIsNone(http.proxy_for("https", "source.example"))
+            a.turn_proxy(True)
+            self.assertTrue(kept()[1])
+            tried.return_value = [False, True]
+            self.assertIn("GitHub does not answer", a.turn_proxy(True))
+            # Turned off while it was tried: it stays off.
+            def off(address):
+                self.assertEqual((a.i["proxy_check"]["busy"], a.i["proxy_check"]["server"]), (True, "[fd00::1]:9"))
+                a.turn_proxy(False)
+                return [True, True]
+            tried.side_effect = off
+            with self.assertRaisesRegex(app_mod.TaskError, "Cancelled"):
+                a.turn_proxy(True)
+            self.assertFalse(kept()[1])
+            self.assertIsNone(a.i["proxy_check"])
+        # One that does not connect changes nothing.
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            closed = "127.0.0.1:%d" % s.getsockname()[1]
+        with self.assertRaisesRegex(app_mod.TaskError, "The proxy could not be reached"):
+            a.set_proxy("http", closed, "me", "s3cr3t")
+        self.assertEqual(kept(), ("socks5://you:pw@[fd00::1]:9", False))
+        # Kept for the page opened again; its password is not.
+        self.assertEqual(a.snapshot()["proxy_check"], {"on": True, "kind": "http", "server": closed, "user": "me",
+                                                       "busy": False, "error": http.PROXY_GONE})
+        a.turn_proxy(False, forget=True)
+        self.assertEqual((kept(), a.snapshot()["settings"]["proxy"]), (("", False), None))
+
+    def test_a_proxy_is_tried_first(self):
+        """Only a TLS answer from the real server counts; what is wrong is said."""
+        self.assertEqual(len(http.PROXY_TRIED), 2)
+        for answer, said in ((b"HTTP/1.1 407 Who\r\n\r\n", http.PROXY_USER), (b"HTTP/1.1 404 Not Found\r\n\r\n", http.PROXY_KIND),
+                             (b"HTTP/1.1 502 Bad\r\n\r\n", http.PROXY_CLOSED), (b"", http.PROXY_KIND),
+                             (b"SSH-2.0-x\r\n\r\n", http.PROXY_KIND), (b"HTTP/1.1 200 OK\r\n\r\nnot TLS", http.PROXY_CLOSED)):
+            port, heads = self.server(answer, answer)
+            with self.assertRaises(http.ProxyError) as e:
+                http.try_proxy("http://127.0.0.1:%d" % port, 5)
+            self.assertEqual(e.exception.said, said, answer)
+            self.assertEqual(sorted(h.split()[1] for h in heads), ["gsa.apple.com:443", "raw.githubusercontent.com:443"])
+        listener = socket.create_server(("127.0.0.1", 0))       # accepts and says nothing
+        self.addCleanup(listener.close)
+        with self.assertRaises(http.ProxyError) as e:
+            http.try_proxy("socks5://127.0.0.1:%d" % listener.getsockname()[1], 0.3)
+        self.assertEqual(e.exception.said, "It did not answer in time.")
+
+    def test_only_the_real_server_counts(self):
+        """TLS through the proxy: a certificate that is not trusted is no
+        connection; one of the two hosts is enough, and which one is told."""
+        import ssl
+        import subprocess
+        from unittest.mock import patch
+        d = helpers.scratch("tls")
+        key, cert = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Test", "-days", "1",
+                        "-addext", "subjectAltName=" + ",".join("DNS:" + h for h in http.PROXY_TRIED),
+                        "-keyout", key, "-out", cert], check=True, capture_output=True)
+        served = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        served.load_cert_chain(cert, key)
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(helpers.stop, listener)
+        blocked = set()
+
+        def one(conn):
+            with conn:
+                head = b""
+                while not head.endswith(b"\r\n\r\n"):
+                    head += conn.recv(1)
+                if head.split()[1].decode().split(":")[0] in blocked:
+                    conn.sendall(b"HTTP/1.1 502 No\r\n\r\n")
+                    return
+                conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                try:
+                    with served.wrap_socket(conn, server_side=True) as tls:
+                        tls.recv(1)
+                except OSError:
+                    pass        # refused by the other side
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=one, args=(conn,), daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        at = "http://127.0.0.1:%d" % listener.getsockname()[1]
+        with self.assertRaises(http.ProxyError) as e:
+            http.try_proxy(at, 10)
+        self.assertEqual(e.exception.said, http.PROXY_CLOSED)
+        with patch.object(http, "tls_context", return_value=ssl.create_default_context(cafile=cert)):
+            self.assertEqual(http.try_proxy(at, 10), [True, True])
+            for n, host in enumerate(http.PROXY_TRIED):
+                blocked.add(host)
+                self.assertEqual(http.try_proxy(at, 10), [n != 0, n != 1])
+                blocked.clear()
+
+    def test_a_kept_connection_is_not_used_after_the_proxy_changed(self):
+        """What was asked through one proxy is not asked through it again
+        once another is used, or none; what it kept open is closed."""
+        self.addCleanup(state.save_settings, {"proxy": "", "proxy_on": False})
+        ended = threading.Semaphore(0)
+
+        def proxy():
+            listener, heads = socket.create_server(("127.0.0.1", 0)), []
+            self.addCleanup(helpers.stop, listener)
+
+            def serve():
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as f:
+                    while head := b"".join(iter(f.readline, b"\r\n")) if f.peek(1) else b"":
+                        heads.append(head.split()[0])
+                        conn.sendall(b"HTTP/1.1 200 OK\r\n" + (b"" if heads[-1] == b"CONNECT" else
+                                                             b"Content-Length: 2\r\n") + b"\r\n" +
+                                     (b"" if heads[-1] == b"CONNECT" else b"hi"))
+                ended.release()
+            threading.Thread(target=serve, daemon=True).start()
+            return "http://127.0.0.1:%d" % listener.getsockname()[1], heads
+        (first, one), (second, two) = proxy(), proxy()
+        c = http.Client(timeout=5)
+        for address in (first, first, second):
+            state.save_settings({"proxy": address, "proxy_on": True})
+            self.assertEqual(c.get("http://source.example/").read(), b"hi")
+        self.assertEqual((one, two), ([b"CONNECT", b"GET", b"GET"], [b"CONNECT", b"GET"]))
+        self.assertTrue(ended.acquire(timeout=5), "the first one's connection is still open")
+        state.save_settings({"proxy_on": False})
+        from unittest.mock import patch
+        with patch.object(http.socket, "create_connection", side_effect=OSError("straight")) as dialled:
+            with self.assertRaisesRegex(http.HttpError, "straight"):
+                c.get("http://source.example/")
+            self.assertEqual(dialled.call_args.args[0], ("source.example", 80))
+        self.assertTrue(ended.acquire(timeout=5), "the second one's connection is still open")
+        self.assertEqual(len(two), 2)
+
+    def test_a_socks_proxy_that_ends_the_connection(self):
+        """Once it answered as one, its end is not the wrong kind of proxy."""
+        for answers, said in (((b"",), http.PROXY_KIND), ((b"\5\0", b""), http.PROXY_CLOSED),
+                              ((b"\5\2", b""), http.PROXY_USER), ((b"\5\2", b"\1\0", b""), http.PROXY_CLOSED)):
+            ours, theirs = socket.socketpair()
+            with ours, theirs:
+                theirs.sendall(b"".join(answers))
+                theirs.shutdown(socket.SHUT_WR)
+                with self.assertRaises(http.ProxyError) as e:
+                    http._socks_tunnel(ours, "source.example", 80, "me", "pw")
+                self.assertEqual(e.exception.said, said, answers)
+
+    def test_what_is_wrong_at_the_proxy_is_said(self):
+        """Whatever was asked through it, and however that was told on."""
+        a = app_mod.App()
+        wrong = http.ProxyError(http.PROXY_GONE, "connection refused")
+        try:
+            try:
+                raise wrong
+            except http.HttpError as e:
+                raise RuntimeError("gsa.apple.com: %s" % e) from e
+        except RuntimeError as e:
+            told = e
+        for error in (wrong, told):
+            self.assertEqual(app_mod.said(error), http.PROXY_GONE)
+        # One server a working proxy does not reach is that server's trouble.
+        self.addCleanup(state.save_settings, {"proxy": "", "proxy_on": False})
+        for answer in (b"HTTP/1.1 503 No\r\n\r\n", b"HTTP/1.1 404 No such domain\r\n\r\n"):
+            port, _ = self.server(*[answer] * 4)        # asked again (store.get)
+            state.save_settings({"proxy": "http://127.0.0.1:%d" % port, "proxy_on": True})
+            with self.assertRaisesRegex(store.SourceError, r"\AIt could not be reached\.\Z"):
+                store.read_source("https://dead.example/apps.json", http.Client(timeout=5))
+        self.assertEqual(app_mod.said(http.ProxyError(http.PROXY_CLOSED, "it refused")), "It could not be reached.")
+
+        def job(_):
+            raise wrong
+        self.assertTrue(a.spawn("Pairing file", None, job, renew=False))
+        end = time.monotonic() + 10
+        while not (a.i["task"] or {}).get("done") and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(a.i["task"]["error"], http.PROXY_GONE)
+
+    def test_a_code_apple_did_not_look_at(self):
+        from unittest.mock import Mock, patch
+        gs = Mock()
+        for way, method, status, body, right in (
+                (gsa.DEVICES, "get", 503, b"<html>", None), (("phone", 1, False), "post", 503, b"<html>", None),
+                (("phone", 1, False), "post", 401, b"{}", False), (("phone", 1, False), "post", 200, b"{}", True)):
+            getattr(gs.http, method).return_value = Mock(status=status, read=lambda body=body: body)
+            with patch.object(gsa, "_second_factor_headers", return_value={}):
+                if right is None:
+                    with self.assertRaisesRegex(gsa.Other, "HTTP 503"):
+                        gsa.check_code(gs, {}, way, "123456")
+                else:
+                    self.assertIs(gsa.check_code(gs, {}, way, "123456"), right)
 
 
 class Newer(unittest.TestCase):
@@ -1273,7 +1932,7 @@ class Refreshes(unittest.TestCase):
         cert = type("Cert", (), {"serial": "C1"})()
         self.job = app_mod.Job(None, (None, None), portal.Team("TEAM", "Me", "free", True), "udid", "iPhone")
         self.job.shared[0] = install.Shared(cert, [], ["a.TEAM", "b.TEAM", "c.TEAM"])
-        a.job = lambda signer="": self.job
+        a.job = lambda signer="", download=False: self.job
         a.finish = lambda job: ""
         a.signer_of = lambda e, certs: "apple"
         install.save_installed([install.Installed(bundle_id=i, original_id=i[:1], name=i[:1].upper(), version="1",
@@ -1283,7 +1942,7 @@ class Refreshes(unittest.TestCase):
         plans = [[], ("its App ID b.TEAM expired and is registered again", install.APP_ID_EXPIRED),
                  ("it is signed with another certificate", install.ANOTHER_CERTIFICATE)]
         install.fetch_profiles = lambda portal_, team, entries, sh, status: (cert, plans[:len(entries)], {})
-        install.install_profiles = lambda device, fetched, status: [
+        install.install_profiles = lambda device, fetched, status, team, entries, again: [
             ("ok", now + 6 * self.DAY + 3600, "C1") if p == [] else ("full",) + p for p in fetched[1]]
 
         def restore():
@@ -1363,18 +2022,33 @@ class Refreshes(unittest.TestCase):
         saved = texts.language
         texts.language = lambda: "en"
         self.addCleanup(setattr, texts, "language", saved)
-        ent = type("Ent", (), {"serial": "E1"})()
+        ends = [0]
+        ent = type("Ent", (), {"serial": "E1", "until": lambda self, main, ids: ends[0]})()
         entries = install.installed()
         entries[1].cert_serial = entries[2].cert_serial = "E1"
         install.save_installed(entries)
         self.app.signer_of = lambda e, certs: "E1" if e.cert_serial == "E1" else "apple"
         jobs = {"E1": app_mod.Job(None, (None, None), None, "udid", "iPhone", enterprise=ent)}
-        self.app.job = lambda signer="": jobs.get(signer, self.job)
+        self.app.job = lambda signer="", download=False: jobs.get(signer, self.job)
         task = self.run_task(lambda a: a.refresh_all())
         self.assertEqual(task["step"], "1 app refreshed, valid for 6 days. 2 apps with a certificate need no refresh.")
         texts.language = lambda: "tr"
         self.assertEqual(self.run_task(lambda a: a.refresh_all())["step"],
                          "1 uygulama yenilendi, 6 gün geçerli. Sertifikalı 2 uygulama yenileme gerektirmez.")
+        # Its profile renewed for longer (the certificate added again): signed again with it.
+        texts.language, ends[0], signed = lambda: "en", int(time.time()) + 90 * self.DAY, []
+        self.app.resign = lambda job, e: signed.append(e.bundle_id)
+        self.assertIn("(its certificate's profile was renewed)", self.run_task(lambda a: a.refresh_all())["step"])
+        self.assertEqual(signed, ["b.TEAM", "c.TEAM"])
+        # One deleted on the device is forgotten, not installed again; another signer's record is not touched by it.
+        signed.clear()
+        saved_apps = app_mod.services.installed_apps
+        self.addCleanup(setattr, app_mod.services, "installed_apps", saved_apps)
+        app_mod.services.installed_apps = lambda session: [{"CFBundleIdentifier": "c.TEAM"}]
+        jobs["E1"].versions, report = None, app_mod.Report()
+        self.app.refresh_enterprise(jobs["E1"], [e for e in install.installed() if e.cert_serial == "E1"], report)
+        self.assertEqual((signed, report.gone), (["c.TEAM"], ["B"]))
+        self.assertEqual([e.bundle_id for e in install.installed()], ["a.TEAM", "c.TEAM"])
         self.assertEqual(texts.clauses("تم تجديد تطبيق واحد.", "مدة الصلاحية: يومان.", "ar"),
                          "تم تجديد تطبيق واحد، مدة الصلاحية: يومان.")
         self.assertEqual(texts.clauses("1個のAppを更新しました。", "有効期間は1日です。", "ja"), "1個のAppを更新しました、有効期間は1日です。")
@@ -1600,7 +2274,7 @@ class MobileData(NetCase):
             a.mobile_data()
         # The same question for JIT, but in Airplane Mode (mobile data off) none: the device as it is.
         a.on_mobile_data, self.asked, self.net["cellular"] = None, [], False
-        self.assertFalse(a.mobile_data(jit=True))
+        self.assertFalse(a.mobile_data(near=True))
         self.assertEqual(self.asked, [])
         # Any other task in Airplane Mode needs the internet first: it asks.
         self.replies = [("Continue on mobile data", None)]
@@ -1609,6 +2283,26 @@ class MobileData(NetCase):
         self.net["wifi"] = True
         a.on_mobile_data = None
         self.assertFalse(a.mobile_data())
+
+    def test_an_app_is_deleted_in_airplane_mode(self):
+        """Only the device is needed (issue 149): on mobile data the question, then Airplane Mode; in Airplane Mode
+        nothing is asked. The list is read on the same tunnel."""
+        from unittest.mock import patch
+        a, gone, listed = self.app, [], []
+        a.airplane = lambda: "in airplane mode"
+        a.device = lambda wait=True, airplane=False, force=False: "as it is, airplane=%s" % airplane
+        a.load_device_apps = listed.append
+        with patch.object(app_mod.services, "uninstall", lambda s, b: gone.append((s, b))), \
+                patch.object(app_mod.session_mod, "looped", return_value=True):
+            self.replies = [("Continue on mobile data", None)]
+            task = self.run_task(lambda app: app.delete_app("com.a.T"), {"action": "delete"})
+            self.assertFalse(task["error"], task)
+            self.assertEqual((gone, len(self.asked)), ([("in airplane mode", "com.a.T")], 1))
+            a.on_mobile_data, a.mobile_until, self.net["cellular"] = None, 0, False
+            task = self.run_task(lambda app: app.delete_app("com.b.T"), {"action": "delete"})
+            self.assertFalse(task["error"], task)
+        self.assertEqual((gone[1:], len(self.asked)), ([("as it is, airplane=True", "com.b.T")], 1))
+        self.assertEqual(listed, [s for s, _ in gone])
 
     def run_task(self, job, request):
         a = self.app
@@ -1822,7 +2516,7 @@ class MobileData(NetCase):
         a.device = lambda wait=True, airplane=False, force=False: calls.append(airplane) or "session"
         a.task_request = {"action": "jit"}
         out = []
-        t = threading.Thread(target=lambda: out.append(a.jit_session()), name="task")
+        t = threading.Thread(target=lambda: out.append(a.near_device()), name="task")
         t.start()
         while (a.i["task"] or {}).get("wait") != "vpn":
             time.sleep(0.005)
@@ -1835,7 +2529,7 @@ class MobileData(NetCase):
 
         def waits():
             try:
-                a.jit_session()
+                a.near_device()
             except app_mod.Cancelled as e:
                 raised.append(e)
         t = threading.Thread(target=waits, name="task")
@@ -1847,6 +2541,59 @@ class MobileData(NetCase):
         a.cancelled.clear()
         self.assertEqual((len(raised), calls), (1, [True]))
 
+    def test_downloads_and_signs_before_the_loopback_vpn(self):
+        """Issue 131: GitHub may only be reached through another VPN, and iOS has one at a time. An install the page
+        started on Wi-Fi takes what it needs from the internet first; a Shortcut's, a refresh, a device that is not
+        paired or whose UDID is not known fail as they did."""
+        a, events = self.app, []
+        self.net.update(wifi=True, vpn=False)
+        self.addCleanup(setattr, app_mod.flow, "load_record", app_mod.flow.load_record)
+        app_mod.flow.load_record = lambda: "record"
+        self.session.VPN_WAIT = 0.01
+        self.addCleanup(setattr, self.session, "VPN_WAIT", 5)
+        self.session.looped = lambda wait: self.net["vpn"]
+        a.i["setup"].update(udid="U", device_name="iPhone", devmode=True)
+        a.i["device_apps"] = [{"bundle_id": "x.y", "version": "1"}]
+        a.apple = lambda: ("gs", "account")
+        a.team_checked = lambda apple: portal.Team("TEAM", "Me", "free", True)
+        live = type("Session", (), {"udid": "U"})()
+
+        def device(wait=True, airplane=False, force=False):
+            a.check_route(airplane, force)
+            events.append("device")
+            return live
+        a.device = device
+
+        def go(**kw):
+            job = a.job("apple", **kw)
+            events.append("downloads and signs")
+            self.assertEqual((job.later, job.cellular, job.device_ids(a.i["device_apps"])), (True, False, ["x.y"]))
+            self.assertIs(job.session, live)
+            self.assertIs(job.device_ids([]), live)
+        a.task_request = {"action": "install"}
+        t = threading.Thread(target=go, kwargs={"download": True}, name="task")
+        t.start()
+        end = time.monotonic() + 10
+        while (a.i["task"] or {}).get("wait") != "vpn" and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual((events, a.i["task"]["step"]), (["downloads and signs"], "Connect the loopback VPN."))
+        self.net["vpn"] = True
+        t.join(10)
+        self.assertEqual(events, ["downloads and signs", "device"])
+        # Connected from the start: the device first, as ever.
+        job = self.in_task(lambda: a.job("apple", download=True))
+        self.assertEqual((job.later, job.device_ids(None)), (False, live))
+        self.net["vpn"] = False
+        for changed, kw in (({}, {}), ({"request": {"action": "install", "command": True}}, {"download": True}),
+                            ({"udid": ""}, {"download": True}), ({"devmode": False}, {"download": True}),
+                            ({"record": None}, {"download": True})):
+            a.task_request = changed.get("request", {"action": "install"})
+            a.i["setup"].update(udid=changed.get("udid", "U"), devmode=changed.get("devmode", True))
+            app_mod.flow.load_record = lambda: changed.get("record", "record")
+            with self.subTest(changed), self.assertRaises(app_mod.TaskError) as e:
+                self.in_task(lambda: a.job("apple", **kw))
+            self.assertEqual(str(e.exception), self.session.NO_VPN)
+
     def test_a_shortcuts_jit_fails_at_once_without_the_loopback_vpn(self):
         self.net.update(wifi=True, vpn=False)
         self.session.VPN_WAIT = 0.01
@@ -1854,7 +2601,7 @@ class MobileData(NetCase):
         self.app.task_request = {"action": "jit", "command": True}
         self.app.wait_for = lambda *args: self.fail("a Shortcut's command does not wait")
         with self.assertRaises(app_mod.TaskError) as e:
-            self.in_task(self.app.jit_session)
+            self.in_task(self.app.near_device)
         self.assertEqual(str(e.exception), self.session.NO_VPN)
 
     def test_a_check_that_fails_stays_waiting(self):
@@ -1917,6 +2664,72 @@ class MobileData(NetCase):
             a.pair()
         self.assertEqual(str(e.exception), "Pairing needs Wi-Fi. Join Wi-Fi and try again.")
 
+    def test_what_sidestore_hands_over_is_taken_once(self):
+        """Only the answer to BariStore's own question, and nothing of it on the page or in the log."""
+        a, opened, tasks, ok = self.app, [], [], [True]
+        a.open_app = lambda url: opened.append(url) or ok[0]
+        a.spawn = lambda title, retry, job, renew=True: tasks.append((title, retry, job)) or True
+        a.import_certificate = lambda data, password: (data, password)
+        a.import_pairing = lambda data: data
+        link = lambda what, key: {"kind": "sidestore", "parts": [what, key, "c2VjcmV0", "12AB"]}
+        with self.assertRaisesRegex(app_mod.TaskError, "Sign in to Apple first"):
+            a.ask_sidestore("certificate")
+        a.team = lambda: "team"
+        lines = []
+        self.addCleanup(setattr, app_mod, "log", app_mod.log)
+        app_mod.log = lines.append
+        for what, title, got in (("certificate", "Importing a certificate", ("c2VjcmV0", "12AB")), ("pairing", "Pairing", b"secret")):
+            a.ask_sidestore(what)
+            self.assertTrue(opened[-1].startswith("sidestore://%s?" % what))
+            key = a.sidestore[1]
+            self.assertIsNone(a.open_link(link(what, key)))
+            self.assertIsNone(a.i["link"])
+            self.assertEqual((tasks[-1][0], tasks[-1][1], tasks[-1][2](a)), (title, None, got))
+            for bad in (link(what, key), link(what, "0" * 16)):        # again, or never asked for
+                a.open_link(bad)
+                self.assertEqual((a.i["link"]["error"], a.i["link"]["parts"]), ("This link cannot be opened.", []))
+            a.i["link"] = None
+        a.ask_sidestore("pairing")
+        a.sidestore = a.sidestore[:2] + (0,)
+        a.open_link(link("pairing", a.sidestore[1]))
+        self.assertEqual((a.i["link"]["error"], len(tasks)), ("This link cannot be opened.", 2))
+        self.assertNotIn("c2VjcmV0", "".join(lines))
+        ok[0] = False
+        with self.assertRaisesRegex(app_mod.TaskError, "SideStore did not open"):
+            a.ask_sidestore("pairing")
+        self.assertIsNone(a.sidestore)
+
+    def test_a_pairing_file(self):
+        """Taken once the device took it; one it refuses leaves the pairing there was."""
+        from baristore.pairing import flow, identity
+        a = self.app
+        self.net.update(wifi=True, vpn=True)
+        path = flow.record_path()
+        before = state.read_text("pairing.plist")
+        self.addCleanup(lambda: state.write_private(path, before) if before else os.remove(path))
+        state.write_private(path, "")
+        host = identity.HostIdentity.generate()
+        data = identity.PairingRecord(host, identity.Peer()).remote_only_xml()
+        closed = []
+        reached = type("S", (), {"udid": "UDID", "close": lambda s: closed.append(1), "properties": {
+            "DeviceName": "My iPhone", "ProductType": "iPhone12,1", "OSVersion": "18.7"}})()
+
+        def refuse(record, wait=True):
+            raise self.session.NotPaired()
+        a.device = lambda *args, **more: None
+        a._open_session = refuse
+        with self.assertRaisesRegex(app_mod.TaskError, "does not accept this pairing file"):
+            a.import_pairing(data)
+        self.assertIsNone(flow.load_record())
+        with self.assertRaisesRegex(app_mod.TaskError, "not a pairing file"):
+            a.import_pairing(b"hello")
+        a._open_session = lambda record, wait=True: reached
+        self.assertEqual(a.import_pairing(data), "Paired with My iPhone.")
+        kept = flow.load_record()
+        self.assertEqual((kept.host.identifier, kept.host.seed, kept.peer.udid, kept.peer.model, closed),
+                         (host.identifier, host.seed, "UDID", "iPhone12,1", [1]))
+        self.assertTrue(a.i["setup"]["paired"])
+
     def test_apple_first_then_airplane_mode(self):
         a, events = self.app, []
         cert = type("Cert", (), {"serial": "C1"})()
@@ -1932,7 +2745,8 @@ class MobileData(NetCase):
         install.fetch_profiles = lambda p, team, es, sh, status: events.append("profiles from Apple") or (
             cert, [[], ("signed with another", install.ANOTHER_CERTIFICATE)], {})
 
-        def put_profiles(device, fetched, status):
+        def put_profiles(device, fetched, status, team, there, again):
+            self.assertEqual((there, again), (entries, False))
             events.append("profiles on the device: %s" % device())
             return [("ok", 0, "C1"), ("full", "signed with another", install.ANOTHER_CERTIFICATE)]
         install.install_profiles = put_profiles
@@ -1968,10 +2782,10 @@ class DiskImage(NetCase):
         self.refuse = [False]
         self.identity = {"Cryptex1,Version": "26.4", "Manifest": {"Cryptex1,GenericDmg": {"Digest": b"\x01\x02"}}}
         self.chip = {"img4_chip_ecid": 77}
-        jit.ddi_kept = lambda: self.kept[0]
-        jit.ddi_download_size = lambda client: 0 if self.kept[0] else 21_000_000
+        jit.ddi_kept = lambda image: self.kept[0]
+        jit.ddi_download_size = lambda client, image: 0 if self.kept[0] else 21_000_000
 
-        def files(client, progress):
+        def files(client, progress, image):
             if not self.kept[0]:
                 self.events.append("files on %s" % ("mobile data" if self.net["cellular"] else "nothing"))
             self.kept[0] = True
@@ -2035,6 +2849,28 @@ class DiskImage(NetCase):
         self.in_task(self.app.jit_device)
         self.assertEqual(self.events[-2:], ["Apple on Wi-Fi", "installed on session 1 with ticket-nonce-1"])
         self.assertEqual(self.jit.kept_ticket(self.identity, self.chip, b"nonce-1")[0], b"ticket-nonce-1")
+
+    def test_before_ios_26_4_the_image_mounter_takes_it(self):
+        from baristore.device import mounter
+        stored = [None]
+        for name, fake in (("mounted", lambda s: False), ("kept_ticket", lambda s, image: stored[0]),
+                           ("signing", lambda s: self.events.append("asked %s" % s) or ("about", 77, b"nonce")),
+                           ("ticket", lambda client, *about: self.events.append("Apple signs") or b"new"),
+                           ("mount", lambda s, image, trust, ticket: self.events.append((image, trust, ticket)))):
+            self.addCleanup(setattr, mounter, name, getattr(mounter, name))
+            setattr(mounter, name, fake)
+        self.jit.ddi_files = lambda client, progress, image: (None, ["image", "trust"])
+        self.net["wifi"] = self.kept[0] = True
+        self.app.facts = {"ProductType": "iPhone12,1", "OSVersion": "18.7"}
+        self.assertEqual(self.in_task(self.app.jit_device), "session 2")
+        self.assertEqual(self.events, ["asked session 1", "Apple signs", ("image", "trust", b"new")])
+        # The ticket the device kept: no Apple.
+        self.events.clear()
+        stored[0] = b"kept"
+        self.in_task(self.app.jit_device)
+        self.assertEqual(self.events, [("image", "trust", b"kept")])
+        self.app.facts["OSVersion"] = "26.4"
+        self.assertIs(self.app.disk_image(), self.jit.CRYPTEX)
 
     def test_airplane_mode_asks_nothing_and_goes_to_the_device(self):
         self.net["cellular"] = False
@@ -2130,6 +2966,47 @@ class SelfUpdate(unittest.TestCase):
             update.published = lambda: published
             a.check_self_update()
             self.assertEqual(a.snapshot()["self_update"], shown)
+
+    def test_what_is_new(self):
+        """Shown once after an update, with the news of every version in between; never at a first start (issue 111)."""
+        from unittest.mock import patch
+        from baristore import update
+        news = update.listed_changes({"9.0.0": {"en": ["c", 1], "tr": ["ç"]}, "9.1.0": {"en": ["d"]}, "8.0.0": {"en": ["b"]},
+                                      "x": {"en": ["?"]}, "6.0.0": {"tr": ["?"]}, "5.0.0": 1})
+        self.assertEqual([c["version"] for c in news], ["9.1.0", "9.0.0", "8.0.0"])
+        self.assertEqual(news[1]["notes"], {"en": ["c"], "tr": ["ç"]})
+        self.assertEqual(update.listed_changes([1]), [])
+        self.addCleanup(state.save_settings, {"version_seen": "", "setup_done": False})
+        for version, seen, done, shown in (
+                ("9.1.0", "8.0.0", True, ["9.1.0", "9.0.0"]), ("9.1.0", "9.1.0", True, []),
+                ("9.1.0", "", True, ["9.1.0"]),                       # updated from one that kept no version
+                ("9.1.0-alpha.2", "9.1.0-alpha.1", True, ["9.1.0"]),  # each test build
+                ("9.2.0", "9.1.0", True, []), ("9.1.0", "", False, [])):
+            state.save_settings({"version_seen": seen, "setup_done": done})
+            with patch.object(update, "VERSION", version), patch.object(update, "listed_changes", return_value=news):
+                self.assertEqual([c["version"] for c in update.unseen() or []], shown, (version, seen))
+        self.assertEqual(state.settings()["version_seen"], "9.1.0", "a first start has seen its own")
+
+    def test_when_the_apps_expire(self):
+        """`baristore expiry`, for a widget or a Shortcut (issue 65): the first to expire first, no network."""
+        import json
+        from unittest.mock import patch
+        from baristore import main
+        self.addCleanup(install.save_installed, [])
+        now, out = int(time.time()), []
+        install.save_installed([install.Installed(bundle_id="b", name="B", expires=now + 3 * 86400 + 60),
+                                install.Installed(bundle_id="a", name="A", expires=now + 60),
+                                install.Installed(bundle_id="n", name="N")])
+        with patch.object(main, "say", out.append):
+            self.assertEqual((main.expiry(False), main.expiry(True)), (0, 0))
+            install.save_installed([])
+            main.expiry(False)
+            main.expiry(True)
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(now + 60))
+        self.assertEqual(out[0], "A: " + at)
+        self.assertTrue(out[1].startswith("B: "))
+        self.assertEqual([(x["name"], x["device"], x["days"]) for x in json.loads(out[2])], [("A", "", 0), ("B", "", 3)])
+        self.assertEqual(json.loads(out[4]), [])
 
 
 class ReadJson(unittest.TestCase):

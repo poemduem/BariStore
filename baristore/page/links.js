@@ -38,7 +38,7 @@ function openLink(l) {
     inform({ link: l.id, title: "This link cannot be opened.", message: l.error, html: linkText(l), run: done });
     return;
   }
-  if (l.steps) { done(); moduleSteps(l.steps); return; }
+  if (l.steps) { done(); moduleSteps(l.steps, l.unasked); return; }
   if (l.kind === "jit" || l.kind === "lcjit") {       // a Home Screen icon: the tap was the ask
     done();
     act("jit", { bundle_id: l.bundle_id, name: l.name, lc: l.kind === "lcjit" }).then((r) => { if (!r.ok) toast(r.message, true); });
@@ -86,6 +86,6 @@ function chooseApp(l) {
   const done = () => linkDone(l.id);
   ask({ link: l.id, title: t("Which app?"), message: t("More than one app has this identifier."), cancel: done,
     picks: l.choices.map((c) => () => { done(); linkTo("featured", [appPage(c.key, c.version, c.offer)]); }),
-    html: () => `<div class="signers">${l.choices.map((c, i) => `<button class="signer" onclick="picked(${i})">${iconHtml(appOf(c.key) || { name: c.app })}
+    html: () => `<div class="signers">${l.choices.map((c, i) => `<button class="signer" onclick="picked(${i})">${iconHtml(appOf(c.key) ? asShown(appOf(c.key), c.version) : { name: c.app })}
       <div class="grow"><div class="b ell" dir="auto">${esc(c.app)}</div><div class="muted small ell" dir="auto">${esc(c.source)}</div></div></button>`).join("")}</div>` });
 }

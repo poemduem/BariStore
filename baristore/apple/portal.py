@@ -1,6 +1,7 @@
 """Developer services (developerservices2.apple.com, protocol QH65B2): teams,
 devices, development certificates, App IDs, app groups, profiles, and the
-v1 bundleIds PATCH that adds Increased Memory Limit."""
+v1 bundleIds PATCH that adds Increased Memory Limit and Extended Virtual
+Addressing."""
 
 import base64
 import json
@@ -10,6 +11,7 @@ import uuid
 
 from .. import crypto, der, http, state
 from ..log import line as log
+from . import anisette, gsa
 
 MACHINE_NAME = "BariStore"
 CERTS_FULL = 7460           # submitDevelopmentCSR's code when the team has no room for a certificate
@@ -40,8 +42,8 @@ class HeadersUnavailable(PortalError):
 
 class SessionEnded(PortalError):
     """The developer services refused the session's token (1100, or HTTP
-    401): its account is marked `ended`, and a new token, else a new sign-in,
-    is what helps."""
+    401), or no anisette server takes its identity: its account is marked
+    `ended`, and a new token, else a new sign-in, is what helps."""
 
 
 class DevCert:
@@ -122,7 +124,7 @@ def spki_matches(spki, pkcs1_public):
 
 def load_key():
     try:
-        with open(state.path("signing-key.der"), "rb") as f:
+        with open(state.mine("signing-key.der"), "rb") as f:
             return crypto.rsa_from_der(f.read())
     except (OSError, ValueError, TypeError):
         return None
@@ -134,7 +136,7 @@ def load_or_create_key():
         return key
     log("portal: generating a 2048-bit signing key")
     key = crypto.rsa_generate(2048)
-    state.write_private(state.path("signing-key.der"), crypto.rsa_to_der(key))
+    state.write_private(state.mine("signing-key.der"), crypto.rsa_to_der(key))
     return key
 
 
@@ -165,12 +167,17 @@ class CertSummary:
 
 
 class Portal:
-    def __init__(self, gs, account):
+    def __init__(self, gs, account, tv=False):
         self.gs, self.account = gs, account
+        self.tv = tv            # for an Apple TV: its devices and profiles are tvOS's
 
     def _headers(self):
         try:
             a = self.gs.portal_headers()
+        except anisette.IdentityLost as e:
+            log("portal: %s" % e)
+            self.account.ended = True
+            raise SessionEnded(gsa.SIGN_IN_LOST) from e
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, http.HttpError) as e:
             raise HeadersUnavailable(str(e)) from e
         h = self.gs.base_headers(False)
@@ -179,7 +186,8 @@ class Portal:
         h["X-Apple-I-Identity-Id"] = self.account.adsid
         return h
 
-    def call(self, endpoint, team=None, body=None):
+    def call(self, endpoint, team=None, body=None, watch=False):
+        """`watch`: the request is about an Apple Watch or a watch app: the iOS service, told watchOS."""
         platform = "" if endpoint == "listTeams" else "ios/"
         url = "https://developerservices2.apple.com/services/QH65B2/%s%s.action?clientId=XABBG36SBA" % (
             platform, endpoint)
@@ -188,6 +196,11 @@ class Portal:
                      "requestId": str(uuid.uuid4()).upper(), "userLocale": ["en_US"]})
         if team:
             body["teamId"] = team
+        # Not listDevices: it lists every kind (as AltServer and Sidelight ask).
+        if self.tv and endpoint in ("addDevice", "downloadTeamProvisioningProfile"):
+            body.update({"DTDK_Platform": "tvos", "subPlatform": "tvOS"})
+        elif watch:
+            body["DTDK_Platform"] = "watchos"
         waits = list(RETRY_WAITS) if endpoint in READS else []
         while True:
             try:
@@ -231,12 +244,14 @@ class Portal:
         r = self.call("listTeams")
         return [Team(_s(t, "teamId"), _s(t, "name"), _s(t, "type"), is_free(t)) for t in _list(r, "teams")]
 
-    def ensure_device(self, team, udid, name):
-        """Registers the device unless the team already has it."""
+    def ensure_device(self, team, udid, name, watch=False):
+        """Registers the device unless the team already has it; whether it did."""
         norm = lambda u: u.replace("-", "").lower()
-        if any(norm(_s(d, "deviceNumber")) == norm(udid) for d in _list(self.call("listDevices", team), "devices")):
-            return
-        self.call("addDevice", team, {"deviceNumber": udid, "name": name})
+        listed = _list(self.call("listDevices", team, watch=watch), "devices")
+        if any(norm(_s(d, "deviceNumber")) == norm(udid) for d in listed):
+            return False
+        self.call("addDevice", team, {"deviceNumber": udid, "name": name}, watch)
+        return True
 
     def certificates(self, team):
         return _list(self.call("listAllDevelopmentCerts", team), "certificates")
@@ -310,7 +325,7 @@ class Portal:
         if listed is None:
             raise PortalError("This Apple ID does not list that certificate: it belongs to another Apple ID, or it "
                               "was revoked. Export it again where BariStore signs with it.")
-        state.write_private(state.path("signing-key.der"), crypto.rsa_to_der(key))
+        state.write_private(state.mine("signing-key.der"), crypto.rsa_to_der(key))
         return DevCert.listed(listed, cert_der, key).serial
 
     def app_ids(self, team):
@@ -328,25 +343,30 @@ class Portal:
         r = self.call("updateAppId", team, body)
         return to_app_id(r["appId"]) if isinstance(r.get("appId"), dict) else app
 
-    def group_id(self, team, group):
-        """The portal's id of an app group, created when missing; None when
-        the team refuses groups."""
-        r = self.call("listApplicationGroups", team)
-        for g in _list(r, "applicationGroupList"):
-            if _s(g, "identifier") == group:
-                return _s(g, "applicationGroup")
-        try:
-            r = self.call("addApplicationGroup", team, {"identifier": group,
-                                                        "name": clean_name("BariStore %s" % group)})
-            return _s(r["applicationGroup"], "applicationGroup") if isinstance(r.get("applicationGroup"), dict) \
-                else None
-        except PortalError as e:
-            log("portal: cannot create group %s: %s" % (group, e))
-            return None
+    def group_ids(self, team, groups):
+        """The portal's id of each app group of `groups`, created when
+        missing: {group: id}, without those the team refuses."""
+        have = {_s(g, "identifier"): _s(g, "applicationGroup")
+                for g in _list(self.call("listApplicationGroups", team), "applicationGroupList")}
+        out = {}
+        for group in groups:
+            if group not in have:
+                try:
+                    r = self.call("addApplicationGroup", team, {"identifier": group,
+                                                                "name": clean_name("BariStore %s" % group)})
+                except PortalError as e:
+                    log("portal: cannot create group %s: %s" % (group, e))
+                    continue
+                made = r.get("applicationGroup")
+                have[group] = _s(made, "applicationGroup") if isinstance(made, dict) else ""
+            if have[group]:
+                out[group] = have[group]
+        return out
 
-    def assign_group(self, team, app, group_id):
-        """Enables App Groups on the App ID when it is off and assigns the
-        group. False when the team refuses."""
+    def assign_groups(self, team, app, group_ids):
+        """Enables App Groups on the App ID when it is off and gives it these
+        groups, in place of those it has (a list, as AltSign sends it).
+        False when the team refuses."""
         if app.features.get("APG3427HIY") is not True:
             try:
                 self.update_features(team, app, {"APG3427HIY": True})
@@ -354,14 +374,14 @@ class Portal:
                 log("portal: App Groups not enabled: %s" % e)
                 return False
         try:
-            self.call("assignApplicationGroupToAppId", team, {"appIdId": app.id, "applicationGroups": group_id})
+            self.call("assignApplicationGroupToAppId", team, {"appIdId": app.id, "applicationGroups": list(group_ids)})
             return True
         except PortalError as e:
-            log("portal: the App Group was not assigned: %s" % e)
+            log("portal: the App Groups were not assigned: %s" % e)
             return False
 
-    def profile(self, team, app):
-        r = self.call("downloadTeamProvisioningProfile", team, {"appIdId": app.id})
+    def profile(self, team, app, watch=False):
+        r = self.call("downloadTeamProvisioningProfile", team, {"appIdId": app.id}, watch)
         p = r.get("provisioningProfile") if isinstance(r.get("provisioningProfile"), dict) else {}
         if not isinstance(p.get("encodedProfile"), bytes):
             raise PortalError("Apple sent no provisioning profile.")
@@ -369,8 +389,21 @@ class Portal:
 
     def add_increased_memory(self, team, app):
         """Increased Memory Limit on an App ID (works on free teams, as
-        GetMoreRam and isideload show). Needs a new profile and a reinstall to
-        apply."""
+        GetMoreRam and isideload show), with Extended Virtual Addressing where
+        Apple gives it (it refuses a free team: HTTP 403). Both in one
+        request: one that names Increased Memory Limit alone can take the
+        other off an App ID that has it (issue 140). Needs a new profile and a
+        reinstall to apply."""
+        r, text = self._add_capabilities(team, app, "INCREASED_MEMORY_LIMIT", "EXTENDED_VIRTUAL_ADDRESSING")
+        if not r.ok:
+            log("portal: no Extended Virtual Addressing for %s (HTTP %d)" % (app.identifier, r.status))
+            r, text = self._add_capabilities(team, app, "INCREASED_MEMORY_LIMIT")
+        if not r.ok:
+            raise PortalError("Apple refused Increased Memory Limit (HTTP %d): %s" % (
+                r.status, text[:200].decode("utf-8", "replace")))
+
+    def _add_capabilities(self, team, app, *names):
+        """The PATCH that turns these on: (the response, its text)."""
         body = {"data": {
             "type": "bundleIds", "id": app.id,
             "attributes": {"hasExclusiveManagedCapabilities": False, "teamId": team, "bundleType": "bundle",
@@ -378,8 +411,8 @@ class Portal:
             "relationships": {"bundleIdCapabilities": {"data": [{
                 "type": "bundleIdCapabilities",
                 "attributes": {"settings": [], "enabled": True},
-                "relationships": {"capability": {"data": {"id": "INCREASED_MEMORY_LIMIT", "type": "capabilities"}}},
-            }]}},
+                "relationships": {"capability": {"data": {"id": name, "type": "capabilities"}}},
+            } for name in names]}},
         }}
         h = self._headers()
         h["Content-Type"] = "application/vnd.api+json"
@@ -387,9 +420,6 @@ class Portal:
         try:
             r = self.gs.http.patch("https://developerservices2.apple.com/services/v1/bundleIds/" + app.id, headers=h,
                                    body=json.dumps(body, separators=(",", ":")))
-            text = r.read()
+            return r, r.read()
         except http.HttpError as e:
             raise PortalError(str(e)) from e
-        if not r.ok:
-            raise PortalError("Apple refused Increased Memory Limit (HTTP %d): %s" % (
-                r.status, text[:200].decode("utf-8", "replace")))

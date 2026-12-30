@@ -24,11 +24,6 @@ from baristore.sign import codesign  # noqa: E402
 # The store keeps its log open while it runs; a test run closes it as it ends.
 atexit.register(lambda: log._file and log._file.close())
 
-# rootshell's Rust build (debug: `cargo build` at tag v1.2.4) for the
-# differential tests; they skip without it.
-RUST = os.environ.get("BARISTORE_RUST")
-
-
 def scratch(name="t"):
     return tempfile.mkdtemp(prefix="baristore-%s-" % name)
 
@@ -56,19 +51,59 @@ def macho(text):
     return bytes(d)
 
 
+def library(needs=(), name="", platform=2, weak=(), arm64e=False, kind=codesign.MH_DYLIB, encrypted=False):
+    """A library (or a program) made for `platform`, called `name`, that loads `needs` and does without `weak`."""
+    d = bytearray(macho(0x8000))
+    struct.pack_into("<I", d, 12, kind)
+    if arm64e:
+        struct.pack_into("<I", d, 8, 0x80000002)
+    commands = [struct.pack("<6I", 0x32, 24, platform, 0, 0, 0)] if platform else []
+    for cmd, names in ((0xD, [name] if name else []), (0xC, needs), (0x80000018, weak)):
+        for n in names:
+            raw = n.encode() + b"\0"
+            raw += bytes(-len(raw) % 8)
+            commands.append(struct.pack("<6I", cmd, 24 + len(raw), 24, 2, 0x10000, 0x10000) + raw)
+    if encrypted:
+        commands.append(struct.pack("<6I", 0x2C, 24, 0x4000, 0x4000, 1, 0))
+    count, size = struct.unpack_from("<2I", d, 16)
+    body = b"".join(commands)
+    d[32 + size:32 + size + len(body)] = body
+    struct.pack_into("<2I", d, 16, count + len(commands), size + len(body))
+    return bytes(d)
+
+
 def armv7():
     """A thin 32-bit (armv7) Mach-O's header, as old tweak libraries carry
     beside their arm64 slice."""
     return struct.pack("<7I", 0xFEEDFACE, 12, 9, 6, 0, 0, 0) + b"\0" * (0x4000 - 28)
 
 
+def watch_macho(text):
+    """A thin arm64_32 executable, an Apple Watch's: `macho` with the 32-bit header, segments (__PAGEZERO too) and
+    sections, a UUID and a library it loads."""
+    name = lambda n: n.ljust(16, b"\0")
+    segment = lambda n, at, size, off, length, sections: struct.pack(
+        "<II16s8I", 1, 56 + 68 * sections, name(n), at, size, off, length, 5, 5, sections, 0)
+    library = b"/usr/lib/libSystem.B.dylib\0\0"
+    commands = [segment(b"__PAGEZERO", 0, 0x1000, 0, 0, 0),
+                segment(b"__TEXT", 0x4000, text, 0, text, 1) + struct.pack(
+                    "<16s16s9I", name(b"__text"), name(b"__TEXT"), 0x5000, text - 0x1000, 0x1000, 2, 0, 0, 0, 0, 0),
+                segment(b"__LINKEDIT", 0x4000 + text, 0x4000, text, 0x4000, 0),
+                struct.pack("<II16s", codesign.LC_UUID, 24, b"\xab" * 16),
+                struct.pack("<6I", codesign.LC_LOAD_DYLIB, 24 + len(library), 24, 2, 0, 0) + library]
+    head = struct.pack("<7I", 0xFEEDFACE, codesign.CPU_ARM64_32, 1, codesign.MH_EXECUTE, len(commands),
+                       sum(map(len, commands)), 0) + b"".join(commands)
+    code = bytes(((i - 0x1000) * 13 // 7) & 0xFF for i in range(0x1000, text))
+    return head.ljust(0x1000, b"\0") + code + bytes(0x4000)
+
+
 def fat(*slices):
-    """A fat binary of these slices (arm64, or armv7 for a 32-bit one), each
+    """A fat binary of these slices (arm64, an Apple Watch's arm64_32, or armv7 for another 32-bit one), each
     at a 16 KiB boundary."""
     d = bytearray(struct.pack(">II", 0xCAFEBABE, len(slices)))
     at, body = 0x4000, b""
     for s in slices:
-        cpu = (12, 9) if s[:4] == b"\xce\xfa\xed\xfe" else (0x0100000C, 0)
+        cpu = struct.unpack_from("<2I", s, 4) if s[:4] == b"\xce\xfa\xed\xfe" else (0x0100000C, 0)
         d += struct.pack(">5I", cpu[0], cpu[1], at, len(s), 14)
         padded = s + b"\0" * (-len(s) % 0x4000)
         body += padded

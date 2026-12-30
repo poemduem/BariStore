@@ -9,14 +9,17 @@ import json
 import os
 import pkgutil
 import plistlib
+import re
 import secrets
+import shutil
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from . import der, icons, state, store
+from . import der, icons, package, state, store
 from .apple import portal as portal_mod
 from .device import services
+from .device.session import OpenError
 from .log import line as log
 from .sign import bundle, codesign, p12
 
@@ -30,6 +33,7 @@ LIVECONTAINER_SIDESTORE = "livecontainer+sidestore"   # SideStore's files inside
 STIKDEBUG = "stikdebug"                       # reads the pairing file
 
 INCREASED_MEMORY = "com.apple.developer.kernel.increased-memory-limit"
+EXTENDED_ADDRESSING = "com.apple.developer.kernel.extended-virtual-addressing"
 IMPORT_INSTEAD = "Import that device's certificate instead"
 
 
@@ -53,8 +57,8 @@ def clean_name(value):
 
 
 class Options:
-    """remove_extensions: leave app extensions out (saves App IDs: a free
-    team gets 10 a week); increased_memory: ask Apple for Increased Memory
+    """remove_extensions: leave app extensions and the watch app out (saves
+    App IDs: a free team gets 10 a week); increased_memory: ask Apple for Increased Memory
     Limit on the main App ID; icon: a picture of the user's as the app's icon
     (a file in app-icons/), "" keeps the app's own; copy: "LiveContainer2" or
     "LiveContainer3", made from LiveContainer as LiveContainer makes them
@@ -64,26 +68,42 @@ class Options:
     (an app installed before 1.3.4 has an App ID for each); keep_id: signed
     with a certificate, the app keeps its own identifier, so the
     notifications sent to it reach it (issue 57; an app installed before
-    keeps the identifier it has)."""
+    keeps the identifier it has); entitlements: what a module asks of the main
+    app's profile (True: it must grant it, False: it is left out);
+    watch_app: its Apple Watch app is signed for the paired watch and
+    installed on it; keep_signature: a module's app installed as it is signed, by whom it is,
+    with nothing of BariStore's in it; effects: 1.6's modules (modules.settle);
+    libraries: the .dylib files added to it, by their names in libraries/ (libraries.py)."""
 
     def __init__(self, remove_extensions=False, increased_memory=False, icon="", copy="", main_profile=False,
-                 keep_id=False, rename="", effects=None):
+                 keep_id=False, rename="", effects=None, entitlements=None, keep_signature=False,
+                 watch_app=False, libraries=()):
+        self.libraries = [n for n in libraries if isinstance(n, str)] if isinstance(libraries, (list, tuple)) else []
         self.remove_extensions, self.increased_memory, self.icon = remove_extensions, increased_memory, icon
         self.rename = clean_name(rename)
         self.effects = dict(effects) if isinstance(effects, dict) else {}
+        self.entitlements = {k: v for k, v in entitlements.items() if isinstance(k, str) and isinstance(v, bool)} \
+            if isinstance(entitlements, dict) else {}
+        self.keep_signature, self.watch_app = keep_signature, watch_app
         self.copy = copy if copy in LIVECONTAINER_COPIES else ""
         self.main_profile, self.keep_id = main_profile, keep_id
 
     def json(self):
         return {"remove_extensions": self.remove_extensions, "increased_memory": self.increased_memory,
-                "icon": self.icon, "copy": self.copy, "main_profile": self.main_profile, "keep_id": self.keep_id, "rename": self.rename, **({"effects": self.effects} if self.effects else {})}
+                "icon": self.icon, "copy": self.copy, "main_profile": self.main_profile, "keep_id": self.keep_id, "rename": self.rename,
+                **{k: getattr(self, k) for k in ("effects", "entitlements", "keep_signature", "watch_app", "libraries") if getattr(self, k)}}
+
+    def but(self, **changes):
+        """These options with `changes`."""
+        return Options.of({**self.json(), **changes})
 
     @classmethod
     def of(cls, d):
         d = d if isinstance(d, dict) else {}
         text = lambda k: d.get(k) if isinstance(d.get(k), str) else ""
         return cls(d.get("remove_extensions") is True, d.get("increased_memory") is True, text("icon"), text("copy"),
-                   d.get("main_profile") is True, d.get("keep_id") is True, text("rename"), d.get("effects"))
+                   d.get("main_profile") is True, d.get("keep_id") is True, text("rename"), d.get("effects"), d.get("entitlements"),
+                   d.get("keep_signature") is True, d.get("watch_app") is True, d.get("libraries"))
 
 
 # Installed: what BariStore keeps of an app it installed (installed.json).
@@ -91,7 +111,7 @@ FIELDS = {"bundle_id": "", "original_id": "", "name": "", "version": "", "source
           "team": "", "expires": 0, "installed_at": 0, "icon_url": "", "ids": {}, "increased_memory": False,
           "kind": "", "cert_serial": "", "store_key": "", "origin": "", "channel": "", "custom_icon": "",
           "lc_cert": "", "jit_requests": [], "jit_read": False, "version_date": "", "ipa_version": "",
-          "ipa_build": "", "ipa_id": "", "profile_groups": {}}
+          "ipa_build": "", "ipa_id": "", "profile_groups": {}, "modules": {}, "path": "", "watch_until": 0}
 
 
 class Installed:
@@ -108,6 +128,10 @@ class Installed:
     the IPA it was signed from says (CFBundleShortVersionString,
     CFBundleVersion), written at every signing: a refresh never changes them
     (issue 56);
+    modules: what changed it before it was signed (modules.remembered);
+    path: its folder on the device since BariStore installed it, "" when not
+    known: another one means that another tool installed it again (issue 127);
+    watch_until: when its app on the Apple Watch ends;
     jit_requests: the kinds of JIT request found in its code when it was
     signed (codesign.jit_requests), or since (`jit_read`: whether its code
     was read; apps 1.3.2 and older signed were not)."""
@@ -142,9 +166,7 @@ class Installed:
     def signing_options(self):
         """The options the app is signed with again (an update, a full
         refresh): its own, and Increased Memory Limit kept once it has it."""
-        o = self.options
-        return Options(o.remove_extensions, o.increased_memory or self.increased_memory, o.icon, o.copy,
-                       o.main_profile, o.keep_id, o.rename, o.effects)
+        return self.options.but(increased_memory=self.options.increased_memory or self.increased_memory)
 
 
 def custom_identifier(typed, team):
@@ -210,6 +232,10 @@ def installed():
             e = Installed(**json.loads(json.dumps(d)))      # its own copy: the file's value is kept (state.read_json)
             if not e.bundle_id:
                 continue                                    # no record of an app (M11: another build's file)
+            if e.ipa_path and not os.path.isfile(e.ipa_path):
+                # An update of a-Shell or a restore can give its folder another path.
+                here = os.path.join(state.path("ipas"), os.path.basename(e.ipa_path))
+                e.ipa_path = here if os.path.isfile(here) else e.ipa_path
             if not e.kind:
                 e.kind = guess_kind(e)
             # BariStore's source offers what came from its picks and from a retired default (1.4.3): their updates
@@ -243,25 +269,26 @@ def livecontainer_group(team):
     return "group.com.kdt.livecontainer.%s" % team
 
 
-def group_for(original_main, team, ipa):
-    """The app group an app is given: for apps whose own code reads
+def groups_for(original_main, team, ipa):
+    """The app groups an app is given: for apps whose own code reads
     ALTAppGroups, the group id each looks up (behaviour as documented by
     nab138/isideload); for any other app that came signed with app groups,
-    the first of them under this team, as AltStore and SideStore give an
+    all of them under this team, as AltStore and SideStore give an
     app its groups (FetchProvisioningProfilesOperation: the group's
     identifier, a dot, the team's). An app that finds its group in its own
     entitlements has no container without one: iSH's AppGroup.m, and LinPad
     after it, whose Linux system lives there (a user, on 1.4.0: LinPad
-    failed at its file system, Feather's copy did not)."""
+    failed at its file system, Feather's copy did not). Only the first was
+    given before 1.7.4 (issue 156): an app found no container for its others.
+    LiveContainer + SideStore gets its own (SideStore's, AltStore's) behind
+    the one its apps are in: LiveContainer looks at SideStore's first."""
+    signed = [g if g.endswith("." + team) else "%s.%s" % (g, team) for g in ipa.signed_app_groups()]
     base = original_main.removesuffix(".Beta")
     if base == "com.kdt.livecontainer" and has_sidestore_framework(ipa):
-        return "group.com.SideStore.SideStore.%s" % team
+        return list(dict.fromkeys(["group.com.SideStore.SideStore.%s" % team] + signed))
     if base in ("com.SideStore.SideStore", "com.rileytestut.AltStore", "com.kdt.livecontainer"):
-        return "group.%s.%s" % (original_main, team)
-    own = ipa.signed_app_groups()
-    if not own:
-        return None
-    return own[0] if own[0].endswith("." + team) else "%s.%s" % (own[0], team)
+        return ["group.%s.%s" % (original_main, team)]
+    return list(dict.fromkeys(signed))
 
 
 def new_identifier(original, team):
@@ -320,7 +347,8 @@ class Context:
     user's choice (None: cancelled), the App ID choice, and on a refresh the
     app's identifier and its bundles' identifiers (`previous`)."""
 
-    def __init__(self, gs, account, team, udid, device_name, session, ask, reuse=None, previous=None):
+    def __init__(self, gs, account, team, udid, device_name, session, ask, reuse=None, previous=None, tv=False):
+        self.tv = tv
         self.gs, self.account, self.team = gs, account, team
         self.udid, self.device_name, self.session, self.ask = udid, device_name, session, ask
         self.reuse, self.previous = reuse or Reuse(), previous
@@ -337,8 +365,6 @@ class Shared:
 
     def __init__(self, cert, app_ids, on_device):
         self.cert, self.app_ids, self.on_device = cert, app_ids, on_device
-        # Signing reserves more identifiers in on_device before iOS sees the package.
-        self.before_signing = frozenset(on_device)
 
 
 def shared(portal, team, udid, device_name, session, ask):
@@ -352,6 +378,39 @@ def shared(portal, team, udid, device_name, session, ask):
         on_device = None if isinstance(session, list) else pool.submit(device_ids, session)
         device.result()
         return Shared(cert.result(), app_ids.result(), list(session) if on_device is None else on_device.result())
+
+
+def in_watch(dir):
+    """Whether the bundle in this folder of an app runs on the Apple Watch."""
+    return "/Watch/" in dir + "/"
+
+
+def paired_watches(session):
+    """The UDIDs of the Apple Watches paired with the device; none when it does not say (an iPad has none)."""
+    if session is None or isinstance(session, list):
+        log("install: the device is not reached yet: its watches are not known")
+        return []
+    try:
+        watches = services.paired_watches(session)
+    except (services.ServiceError, OpenError, OSError, ValueError) as e:
+        log("install: the paired watches could not be read: %s" % e)
+        return []
+    log("install: %d paired watch%s" % (len(watches), "" if len(watches) == 1 else "es"))
+    return watches
+
+
+def register_watches(portal, team, watches):
+    """Registers the paired Apple Watches with the team: watchOS refuses a watch app whose profile does not list the
+    watch ("its integrity could not be verified"). The device's own app installs without them, so what fails here is
+    only logged."""
+    for udid in watches:
+        try:
+            new = portal.ensure_device(team, udid, "Apple Watch", watch=True)
+            log("install: a watch %s" % ("is registered now" if new else "was registered already"))
+        except portal_mod.SessionEnded:
+            raise
+        except portal_mod.PortalError as e:
+            log("install: a watch could not be registered: %s" % e)
 
 
 def date(unix):
@@ -371,16 +430,20 @@ def identifiers(apps, main, main_new, previous=None):
         elif b.id.startswith(main.id + "."):
             out[b.dir] = "%s.%s" % (main_new, b.id[len(main.id) + 1:])
         else:
-            out[b.dir] = "%s.%s" % (main_new, b.id.rsplit(".", 1)[-1] or "extension")
+            name = "%s.%s" % (main_new, b.id.rsplit(".", 1)[-1] or "extension")
+            out[b.dir] = next(i for i in [name] + ["%s%d" % (name, n) for n in range(2, len(apps) + 2)]
+                              if i not in out.values())
     return out
 
 
-def fewer(own):
+def fewer(own, opts):
     """What makes an app need fewer App IDs, said when Apple has too few."""
+    if opts.watch_app and any(in_watch(b.dir) for b in own):
+        return " Install on Apple Watch needs more of them."
     return " Use main profile needs only one." if len(own) > 1 else ""
 
 
-def fit_app_ids(ctx, apps, own, main, ids, sh, status):
+def fit_app_ids(ctx, apps, own, main, ids, sh, status, opts):
     """Makes the App IDs fit a free team's 10: when more are needed than are
     left, App IDs of apps no longer on the device are reused (asking first).
     `own`: the bundles that get an App ID of their own (with Use main profile
@@ -403,7 +466,7 @@ def fit_app_ids(ctx, apps, own, main, ids, sh, status):
     def out_of_ids():
         when = " The next one frees up on %s." % date(nxt) if nxt else ""
         return InstallError("Not enough App IDs: this app needs %d, %d of %d are left.%s%s"
-                            % (missing(), left, portal_mod.FREE_APP_IDS, when, fewer(own)))
+                            % (missing(), left, portal_mod.FREE_APP_IDS, when, fewer(own, opts)))
 
     if missing() > left and not known(ids[main.dir]):
         if not free:
@@ -472,6 +535,7 @@ class Prepared:
         self.ids, self.increased_memory, self.kind, self.cert_serial = ids, increased_memory, kind, cert_serial
         self.requests = sorted(requests)
         self.profile_groups = {}
+        self.for_watch = None       # its watch app signed for a paired watch; False: none is paired; None: not wanted
 
 
 INTERMEDIATES = ("AppleWWDRCAG3.cer", "AppleWWDRCAG4.cer", "AppleWWDRCAG5.cer", "AppleWWDRCAG6.cer",
@@ -515,16 +579,15 @@ def read_ipa(ipa_path, opts, team, status, progress):
             progress("Reading the app", pct)
 
     ipa = bundle.Ipa(ipa_path, reading)
-    log("install: read in %.1f s%s" % (time.monotonic() - started, "; %d files outside Payload/ left out"
+    log("install: read in %.1f s%s" % (time.monotonic() - started, "; %d files that are not the app's left out"
                                          % ipa.left_out if ipa.left_out else ""))
     if opts.remove_extensions:
         log("install: removed %d extension files" % ipa.drop_extensions())
+    for watch in ipa.drop_unmatched_watch_siri():
+        log("install: %s: its Siri extension is left out, as the app has none for it" % watch.rsplit("/", 1)[-1])
     if opts.copy:
         bundle.livecontainer_copy(ipa, opts.copy, team)
     main = ipa.main_app()
-    if opts.effects:
-        from . import modules
-        modules.apply_resources(ipa, main, opts)
     if opts.rename:
         bundle.rename_app(ipa, main, opts.rename)
     if opts.icon:
@@ -539,6 +602,91 @@ def read_ipa(ipa_path, opts, team, status, progress):
     return ipa, main
 
 
+def wanted_entitlements(opts, entitlements):
+    """What a module asked of the main app's profile (`Options.entitlements`)."""
+    for key, on in opts.entitlements.items():
+        if not on:
+            entitlements.pop(key, None)
+        elif entitlements.get(key) is not True:
+            raise InstallError("The signing profile does not allow %s." % key)
+
+
+NOT_FOR_TV, FOR_TV = "This app is not made for Apple TV.", "This app is for Apple TV."
+
+
+def fits(ipa_path, facts, tv=False):
+    """Raises InstallError when the app in `ipa_path` is not for the device it would go to: another kind of device, an
+    iPad's app on an iPhone, a newer system. Asked before anything is signed: iOS says it only after all of it was
+    sent. `facts`: the device's ProductType and OSVersion, as far as they are known; `tv`: it is an Apple TV."""
+    pack = package.Package(ipa_path)
+    try:
+        info = pack.info()
+    finally:
+        pack.close()
+    platforms = info.get("CFBundleSupportedPlatforms")
+    if isinstance(platforms, list) and platforms and ("AppleTVOS" if tv else "iPhoneOS") not in platforms:
+        raise InstallError(NOT_FOR_TV if tv else FOR_TV if "AppleTVOS" in platforms else
+                           "This app is not made for iPhone and iPad.")
+    families = info.get("UIDeviceFamily")
+    families = [str(f) for f in (families if isinstance(families, list) else [families]) if f]
+    if families and "3" in families and len(families) == 1 and not tv:
+        raise InstallError(FOR_TV)
+    if families == ["2"] and str(facts.get("ProductType") or "").startswith(("iPhone", "iPod")):
+        raise InstallError("This app is for iPad only.")
+
+    def number(v):
+        parts = [int(n) for n in re.findall(r"\d+", str(v or ""))[:3]]
+        return parts + [0] * (3 - len(parts)) if parts else None
+    wants, has = number(info.get("MinimumOSVersion")), number(facts.get("OSVersion"))
+    if wants and has and wants > has:
+        raise InstallError("This app needs %s %s; the device has %s." % (
+            "tvOS" if tv else "iOS", info["MinimumOSVersion"], facts["OSVersion"]))
+
+
+def with_more_memory(ipa, main, own, for_watch):
+    """The bundles Increased Memory Limit is for: the app, and an extension with an App ID of its own that came signed
+    with a memory entitlement (LiveContainer's LiveProcess, which runs apps in windows of their own; issue 140)."""
+    with bundle.archive(ipa.path) as reader:
+        return {main.dir} | {b.dir for b in own if b.dir != main.dir and not for_watch(b) and any(
+            ipa.signed_entitlements(b.dir + "/" + b.executable, reader).get(k) is True
+            for k in (INCREASED_MEMORY, EXTENDED_ADDRESSING))}
+
+
+def as_signed(ipa_path, udid):
+    """An IPA installed as whoever made it signed it (`Options.keep_signature`): what is looked at is whether iOS can
+    take it at all, so a wrong one is said here and not after it was sent. No profile inside is an App Store app:
+    it does not expire, and runs where its licence (SC_Info) is this device's Apple ID's."""
+    pack = package.Package(ipa_path)
+    try:
+        info = pack.info()
+        executable, main_id = info.get("CFBundleExecutable"), info.get("CFBundleIdentifier")
+        if not isinstance(executable, str) or not isinstance(main_id, str):
+            raise InstallError("The app's Info.plist cannot be read.")
+        signed, encrypted = pack.signature(executable)
+        if not signed:
+            raise InstallError("This app is not signed: it cannot be installed as it is.")
+        files = {p.casefold() for p, _ in pack.list()}
+        if encrypted and "sc_info/%s.sinf" % executable.casefold() not in files:
+            raise InstallError("This App Store app has no licence in its IPA: iOS would not open it.")
+        expires = 0
+        if "embedded.mobileprovision" in files:
+            p = bundle.profile_plist(pack.read("embedded.mobileprovision"))
+            expires = der.unix(p.get("ExpirationDate")) or 0
+            devices = p.get("ProvisionedDevices")
+            if 0 < expires <= now():
+                raise InstallError("This app's signature has expired.")
+            if isinstance(devices, list) and udid and udid not in devices:
+                raise InstallError("This app is signed for other devices.")
+        version = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or ""
+        ids = {pack.root.rstrip("/") + ("/" + d if d else ""): i for d, i, _ in pack.bundles()
+               if i and (not d or d.endswith(".appex"))}
+    finally:
+        pack.close()
+    with open(ipa_path, "rb") as src, open(signed_path(), "wb") as out:
+        shutil.copyfileobj(src, out, 1 << 20)
+    return Prepared(signed_path(), os.path.getsize(ipa_path), main_id, expires, str(version), ids, False, "", "", [])
+
+
 def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
     """Prepares App IDs/profiles and signs. First Apple is asked what every
     app needs (`holder[0]`, the task's Shared, unless it has it already),
@@ -549,7 +697,7 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
     SideStore's Use Main Profile and AltSign sign them (an extension's
     identifier need not match its profile's App ID; LiveContainer's own
     guide installs it so)."""
-    portal = portal_mod.Portal(ctx.gs, ctx.account)
+    portal = portal_mod.Portal(ctx.gs, ctx.account, ctx.tv)
     team = ctx.team.id
     if holder[0] is None:
         holder[0] = shared(portal, team, ctx.udid, ctx.device_name, ctx.session, ctx.ask)
@@ -557,7 +705,11 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
     ipa, main = read_ipa(ipa_path, opts, team, status, progress)
     bundles = ipa.bundles()
     apps = sorted((b for b in bundles if b.kind != bundle.FRAMEWORK), key=lambda b: b.depth())
-    own = [b for b in apps if b.dir == main.dir or not opts.main_profile]
+    watch_app = opts.watch_app and any(in_watch(b.dir) for b in apps)
+    watches = paired_watches(ctx.session) if watch_app else []
+    for_watch = lambda b: bool(watches) and in_watch(b.dir)
+    # With a watch to install on, its app never takes the main profile: watchOS wants its own App ID's, for the watch.
+    own = [b for b in apps if b.dir == main.dir or not opts.main_profile or for_watch(b)]
     if ctx.previous:
         main_new = ctx.previous[1].get(main.dir) or ctx.previous[0]
     else:
@@ -570,7 +722,7 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
             log("install: an app on the device is installed under %s; %s gets %s" % (main_new, main.name, fresh))
             main_new = fresh
             ids = identifiers(apps, main, main_new)
-    fit_app_ids(ctx, apps, own, main, ids, sh, status)
+    fit_app_ids(ctx, apps, own, main, ids, sh, status, opts)
     cert = sh.cert
     leaf_info = der.cert_info(cert.der)
     common_name = der.name_value(leaf_info.subject, "2.5.4.3") or ""
@@ -586,7 +738,7 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
                 found = portal.add_app_id(team, new_id, app_id_name(main.id, main_new, new_id, b.name, team))
             except portal_mod.PortalError as e:
                 if e.code == 9401 or "maximum" in e.message:
-                    raise InstallError("Apple has no App ID left for %s (%s).%s" % (b.name, e, fewer(own)))
+                    raise InstallError("Apple has no App ID left for %s (%s).%s" % (b.name, e, fewer(own, opts)))
                 if ctx.reuse.pick and b.dir == main.dir:
                     raise InstallError("Apple refused the App ID %s (%s). An App ID belongs to one developer "
                                        "everywhere: choose another." % (new_id, e))
@@ -596,21 +748,23 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
         app_ids[b.dir] = found
     if ids[main.dir] not in sh.on_device:
         sh.on_device.append(ids[main.dir])
-    group = livecontainer_group(team) if opts.copy else group_for(main.id, team, ipa)
-    group_id = portal.group_id(team, group) if group else None
-    if group:
-        log("install: app group %s%s" % (group, "" if group_id else " refused"))
+    groups = [livecontainer_group(team)] if opts.copy else groups_for(main.id, team, ipa)
+    group_ids = portal.group_ids(team, groups) if groups else {}
+    for group in groups:
+        log("install: app group %s%s" % (group, "" if group in group_ids else " refused"))
+    register_watches(portal, team, watches)
+    more_memory = with_more_memory(ipa, main, own, for_watch) if opts.increased_memory else ()
     status("Profile%s for %s" % ("" if len(own) == 1 else "s", main.name))
 
     def profile_for(b):
         app_id = app_ids[b.dir]
-        grouped = portal.assign_group(team, app_id, group_id) if group_id else False
-        if opts.increased_memory and b.dir == main.dir:
+        grouped = portal.assign_groups(team, app_id, group_ids.values()) if group_ids else False
+        if b.dir in more_memory:
             try:
                 portal.add_increased_memory(team, app_id)
             except portal_mod.PortalError as e:
                 log("install: increased memory refused: %s" % e)
-        return grouped, portal.profile(team, app_id)
+        return grouped, portal.profile(team, app_id, watch=for_watch(b))
 
     with ThreadPoolExecutor(min(len(own), 8)) as pool:
         answers = [f.result() for f in [pool.submit(profile_for, b) for b in own]]
@@ -624,6 +778,10 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
         entitlements = p.get("Entitlements")
         if not isinstance(entitlements, dict):
             raise InstallError("the profile has no entitlements")
+        if for_watch(b):
+            listed = p.get("ProvisionedDevices") or []
+            log("install: the profile of %s lists %d of %d paired watches" % (
+                ids[b.dir], sum(1 for w in watches if w in listed), len(watches)))
         profiles[b.dir] = (grouped, profile, entitlements, ids[b.dir])
     increased_memory = profiles[main.dir][2].get(INCREASED_MEMORY) is True
     if opts.increased_memory and not increased_memory:
@@ -635,16 +793,15 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
     for b in apps:
         # An extension of Use main profile: the app's profile, App ID and groups; Increased Memory Limit is the app's.
         grouped, profile, entitlements, app_id = profiles.get(b.dir) or profiles[main.dir]
-        if grouped and group:
-            info_edits[b.dir] = {"ALTAppGroups": [group]}
+        if grouped:
+            info_edits[b.dir] = {"ALTAppGroups": list(group_ids)}
         entitlements = dict(entitlements)
         if b.dir not in profiles:
             entitlements.pop(INCREASED_MEMORY, None)
         entitlements["application-identifier"] = "%s.%s" % (team, app_id)
         entitlements["com.apple.developer.team-identifier"] = team
-        if opts.effects and b.dir == main.dir:
-            from . import modules
-            modules.profile_effects(opts, main.id, entitlements)
+        if b.dir == main.dir:
+            wanted_entitlements(opts, entitlements)
         plan_bundles[b.dir] = bundle.Signing(ids[b.dir], profile, entitlements)
     # Bundle names alone are not proof of origin. Before embedding the
     # private key, let the host check the user's grant for this exact IPA.
@@ -666,6 +823,7 @@ def prepare_and_sign(ctx, holder, ipa_path, opts, status, progress):
     log("install: signed and packed in %.1f s" % (time.monotonic() - started))
     prepared = Prepared(signed_path(), size, ids[main.dir], expires or 0, main.version, ids, increased_memory, kind,
                         cert.serial, packing.requests)
+    prepared.for_watch = bool(watches) if watch_app else None
     prepared.profile_groups = {ids[d]: list(p[2].get(bundle.APP_GROUPS) or []) for d, p in profiles.items()}
     return prepared
 
@@ -713,6 +871,30 @@ def signed_with(entry, cert, team):
 ANOTHER_CERTIFICATE = "it was signed with another certificate"
 APP_ID_EXPIRED = "its App ID had expired"
 NO_NEW_PROFILE = "its new profile could not be installed"
+PROFILE_RENEWED = "its certificate's profile was renewed"
+REPLACED = "another tool had installed it"
+INVALID = "its signature was no longer valid"
+
+
+def unfit(entry, app, given, again):
+    """Why a new profile, whose entitlements are `given`, would not keep `entry` running, as the device has it now
+    (`app`, of installation_proxy): (for the log, in short), else None. A refresh took every app for the one BariStore
+    signed, and said "refreshed" of one that no longer opened (issue 127). `again`: it can be signed again now; where
+    it cannot, only what is sure to fail counts."""
+    moved = bool(entry.path and app.get("Path") and app["Path"] != entry.path)
+    signed = app.get("Entitlements")
+    if not moved and isinstance(signed, dict):
+        groups = signed.get(bundle.APP_GROUPS)
+        lost = [k for k, v in signed.items() if k.startswith("com.apple.developer.") and v and k not in given] + [
+            g for g in (groups if isinstance(groups, list) else []) if g not in (given.get(bundle.APP_GROUPS) or [])]
+        if lost:
+            return "the new profile lacks %s" % ", ".join(lost), INVALID
+    log("refresh: %s: on the device%s, profile validated: %s" % (
+        entry.name, ", installed again by another tool" if moved else "", app.get("ProfileValidated")))
+    if not again or not os.path.isfile(entry.ipa_path) or not entry.ipa_version or \
+            (app.get("CFBundleShortVersionString"), app.get("CFBundleVersion")) != (entry.ipa_version, entry.ipa_build):
+        return None
+    return ("another tool installed it again", REPLACED) if moved else None
 
 
 def fetch_profiles(portal, team, entries, sh, status):
@@ -766,13 +948,14 @@ def fetch_profiles(portal, team, entries, sh, status):
             profile = portal.profile(team, app)
             p = bundle.profile_plist(profile)
             ent = p.get("Entitlements") or {}
-            missing = [g for g in groups if g not in (ent.get(bundle.APP_GROUPS) or [])]
+            has = ent.get(bundle.APP_GROUPS) or []
+            missing = [g for g in groups if g not in has]
             increase = memory and not ent.get(INCREASED_MEMORY)
             if missing or increase:
-                for group in missing:
-                    gid = portal.group_id(team, group)
-                    if not gid or not portal.assign_group(team, app, gid):
-                        return None, "could not restore the app group"
+                if missing:
+                    ids = portal.group_ids(team, list(dict.fromkeys(groups + has)))
+                    if any(g not in ids for g in groups) or not portal.assign_groups(team, app, ids.values()):
+                        return None, "could not restore the app groups"
                 if increase:
                     portal.add_increased_memory(team, app)
                 profile = portal.profile(team, app)
@@ -795,16 +978,30 @@ def fetch_profiles(portal, team, entries, sh, status):
         return cert, plans, dict(zip(wanted, pool.map(fetch, wanted.values())))
 
 
-def install_profiles(device, fetched, status):
+def install_profiles(device, fetched, status, team, entries=(), again=True):
     """The quick refresh's part on the device (fetch_profiles' `fetched`). Per app: ("ok", expires, cert serial)
     or ("full", why it needs a full refresh, for the log; why in short, for the answer: ANOTHER_CERTIFICATE,
-    APP_ID_EXPIRED or NO_NEW_PROFILE). `device()`: the session, asked for once the profiles came (on mobile data:
-    in Airplane Mode, S27)."""
+    APP_ID_EXPIRED, NO_NEW_PROFILE, REPLACED or INVALID). `device()`: the session, asked for once the profiles came (on
+    mobile data: in Airplane Mode, S27). `team`: whose old profiles are removed then. `entries`: the apps the plans are
+    for, looked at on the device first (`unfit`, with `again`)."""
     cert, plans, profiles = fetched
-    done, out, session = {}, [], None
-    for plan in plans:
+    done, out, session, there = {}, [], None, {}
+    if entries and any(isinstance(p, list) and all(profiles[a.id][0] for a in p) for p in plans):
+        session = device()
+        status("Installing the new profiles")
+        try:
+            there = {a.get("CFBundleIdentifier"): a for a in services.installed_apps(session, "Entitlements")}
+        except Exception as e:
+            log("refresh: the apps on the device could not be looked at: %s" % e)
+    for n, plan in enumerate(plans):
         if not isinstance(plan, list):
             out.append(("full",) + plan)
+            continue
+        own = next((profiles[a.id][0] for a in plan if there and a.identifier == entries[n].bundle_id), None)
+        why = own and entries[n].bundle_id in there and unfit(
+            entries[n], there[entries[n].bundle_id], bundle.profile_plist(own[0]).get("Entitlements") or {}, again)
+        if why:
+            out.append(("full",) + why)
             continue
         until, failed = None, None
         for app in plan:
@@ -827,6 +1024,78 @@ def install_profiles(device, fetched, status):
             elif t:
                 until = t if until is None else min(until, t)
         out.append(("full", failed, NO_NEW_PROFILE) if failed else ("ok", until or 0, cert.serial))
+    if session is not None:
+        tidy_profiles(session, team)
+    return out
+
+
+def superseded(profiles, team):
+    """The UUIDs of the free profiles of `team` a newer one on the device replaces whole: the same App ID, every
+    certificate and every entitlement of the old one in it. iOS keeps them until they expire, and dozens make
+    Settings › VPN & Device Management slow to open (issue 117)."""
+    def within(old, new):
+        return set(map(str, old)) <= set(map(str, new)) if isinstance(old, list) and isinstance(new, list) else old == new
+
+    newest, out = {}, []
+    for data in profiles:
+        try:
+            p = bundle.profile_plist(data)
+            ents, certs = p["Entitlements"], set(p["DeveloperCertificates"])
+            app_id, at = ents["application-identifier"], (der.unix(p["ExpirationDate"]), der.unix(p["CreationDate"]))
+            if p.get("LocalProvision") is not True or not app_id.startswith(team + ".") or not isinstance(p["UUID"], str):
+                continue
+        except (bundle.BundleError, KeyError, ValueError, TypeError, AttributeError):
+            continue
+        newest.setdefault(app_id, []).append((at, p["UUID"], certs, ents))
+    for same in newest.values():
+        same.sort(key=lambda x: x[0])
+        _, kept, certs, ents = same.pop()
+        out += [u for _, u, c, e in same if u != kept and c <= certs and all(
+            k in ents and within(v, ents[k]) for k, v in e.items())]
+    return out
+
+
+def tidy_profiles(session, team):
+    """Removes what is `superseded`, once the new profile is in place. Never fails the task."""
+    if not team:
+        return
+    try:
+        old = superseded(services.installed_profiles(session), team)
+        for ident in old:
+            services.remove_profile(session, ident)
+        if old:
+            log("profiles: %d old one%s removed" % (len(old), "" if len(old) == 1 else "s"))
+    except Exception as e:
+        log("profiles: the old ones were not removed: %s" % e)
+
+
+def renewed_elsewhere(entries, profiles):
+    """`entries` whose profiles another tool renewed (issue 89: iLoader X, SideStore), with the date that is true now;
+    `profiles`: the device's. An app runs while each of its App IDs has a profile that names the certificate it is
+    signed with. Only a later date is taken: iOS may keep an app's own profile out of this list. It is the app's own
+    profile's, as the other tool shows it: an extension left out, renewed on another day or signed with the app's own
+    profile does not hold the app back (issue 116)."""
+    number = lambda cert: int.from_bytes(der.read(der.cert_info(cert).serial)[0].content, "big")
+    until = {}
+    for data in profiles:
+        try:
+            p = bundle.profile_plist(data)
+            app_id = (p.get("Entitlements") or {}).get("application-identifier")
+            serials = {number(c) for c in p.get("DeveloperCertificates") or []}
+            end = der.unix(p.get("ExpirationDate"))
+        except (bundle.BundleError, ValueError, TypeError, AttributeError, IndexError):
+            continue
+        for serial in serials:
+            until[app_id, serial] = max(end, until.get((app_id, serial), 0))
+    out = []
+    for e in entries:
+        try:
+            serial = int(e.cert_serial, 16)
+        except ValueError:
+            continue
+        end = until.get(("%s.%s" % (e.team, e.bundle_id), serial), 0)
+        if end > e.expires:
+            out.append(e.copy(expires=end))
     return out
 
 
@@ -910,34 +1179,56 @@ def signed_path():
     return state.path("signed.ipa")
 
 
-def install_signed(session, signed, entry, status, confirm=None):
-    """Installs the signed IPA, removes it, and remembers the app."""
+def landed(entry, before, apps):
+    """Whether `apps` (the device's, now) has the build `entry` was signed from, put there since `before` (the apps
+    just before the install). The version alone does not tell a reinstall or a refresh from the copy that was there;
+    its folder does: iOS gives an app a new one at every install."""
+    app = lambda listed: next((a for a in listed if a.get("CFBundleIdentifier") == entry.bundle_id), None)
+    old, new = app(before), app(apps)
+    return bool(new and entry.ipa_build and entry.ipa_version and new.get("CFBundleVersion") == entry.ipa_build and
+                new.get("CFBundleShortVersionString") == entry.ipa_version and
+                (new.get("ProfileValidated") is True or entry.options.keep_signature) and
+                (old is None or bool(old.get("Path") and new.get("Path")) and old["Path"] != new["Path"]))
+
+
+def store_licence(ipa_path):
+    """What iOS is told of an App Store app beside its IPA: its iTunesMetadata.plist and its licence, as the App Store's
+    own tools send them. None for an app with a profile."""
+    with bundle.archive(ipa_path) as z:
+        names = z.namelist()
+        if any(n.count("/") == 2 and n.endswith("/embedded.mobileprovision") for n in names):
+            return None
+        out = {}
+        if "iTunesMetadata.plist" in names:
+            out["iTunesMetadata"] = z.read("iTunesMetadata.plist")
+        sinf = next((n for n in names if n.count("/") == 3 and "/SC_Info/" in n and n.endswith(".sinf")), None)
+        if sinf:
+            out["ApplicationSINF"] = z.read(sinf)
+        return out
+
+
+def install_signed(session, signed, entry, status, confirm=None, to_watch=None):
+    """Installs the signed IPA, removes it, and remembers the app. `confirm`: asks the device whether the app is
+    there after all when the answer to the install was lost. `to_watch`: given the IPA once the app is in place and
+    remembered."""
     try:
         try:
-            services.install(session, signed, status)
+            services.install(session, signed, status,
+                             store_licence(signed) if entry.options.keep_signature else None)
         except services.InstallUnconfirmed:
-            # A lost reply is not permission to send the package twice. Only
-            # reconcile a new install when its exact build appeared on device.
-            if confirm is None or not entry.ipa_build or not entry.ipa_version:
-                raise
-            try:
-                found = confirm()
-            except Exception as error:
-                log("install: could not check the new app: %s" % error)
-                found = []
-            if not any(a.get("CFBundleIdentifier") == entry.bundle_id and
-                       a.get("CFBundleVersion") == entry.ipa_build and
-                       a.get("CFBundleShortVersionString") == entry.ipa_version and
-                       a.get("ProfileValidated") is True for a in found):
+            # A lost reply is not permission to send the package twice.
+            if confirm is None or not confirm():
                 raise
             log("install: confirmed the new build on device after a lost reply")
+        entry.installed_at, entry.path = now(), ""
+        try:
+            save_installed([e for e in installed() if e.bundle_id != entry.bundle_id] + [entry])
+        except InstallError as e:
+            raise RegistryError("Installed, but the app list could not be saved. Check free space.") from e
+        if to_watch:
+            to_watch(signed)
     finally:
         try:
             os.remove(signed)
         except OSError:
             pass
-    entry.installed_at = now()
-    try:
-        save_installed([e for e in installed() if e.bundle_id != entry.bundle_id] + [entry])
-    except InstallError as e:
-        raise RegistryError("Installed, but the app list could not be saved. Check free space.") from e

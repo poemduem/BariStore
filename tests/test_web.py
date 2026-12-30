@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -68,6 +69,16 @@ class Web(unittest.TestCase):
         self.assertEqual([x for x in said if x.startswith("page:")], [])
         self.action(action="source_off", url="https://example.invalid/a.json", off=True)
         self.assertIn("page: source_off", said)
+
+    def test_a_library_for_an_app(self):
+        from baristore import libraries
+        post = lambda name, data: json.loads(self.request("POST", "/%s/api/library?name=%s" % (KEY, name), data)[1])
+        got = post("My%20Tweak%2B.dylib", helpers.library())
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(libraries.shown(got["library"]), "My Tweak+.dylib")
+        self.assertEqual(web._options({"libraries": [got["library"], 5]}).libraries, [got["library"]])
+        self.assertEqual(web._options({"libraries": "x"}).libraries, [])
+        self.assertEqual(post("a.dylib", b"PK"), {"ok": False, "message": "a.dylib is not a .dylib for this device."})
 
     def test_key_and_host(self):
         r, data = self.request("GET", "/%s/" % KEY)
@@ -193,6 +204,15 @@ class Web(unittest.TestCase):
         self.action(action="dismiss")
         return task
 
+    def test_an_error_a_new_sign_in_helps_says_so(self):
+        from baristore.apple import gsa, portal
+        for error, signin in ((gsa.SignInLost("refused"), True), (portal.SessionEnded(gsa.SIGN_IN_LOST), True),
+                              (portal.PortalError("developer services: no answer"), False)):
+            for action, name in (("app_ids", "load_app_ids"), ("certificates", "certificates")):
+                with patch.object(self.app, name, side_effect=error):
+                    r = self.action(action=action)
+                self.assertEqual((r["ok"], r["message"], r.get("signin", False)), (False, str(error), signin))
+
     def test_sources(self):
         """Sources' actions: added once read, turned off and on, imported
         (E22), dragged, removed; the page sees each by `catalog_rev`."""
@@ -299,7 +319,7 @@ class Web(unittest.TestCase):
         # read: it downloads the app itself (1.4.0).
         from baristore import store
         from baristore.device import session
-        app = {"name": "X"}
+        app = {"name": "X", "bundle_id": "x.y"}
         version = {"url": "https://s.example/x.ipa", "source_url": "https://s.example/s.json"}
         opened = []
         saved = store.sources, self.app._version, self.app.lc_sources, self.app.open_livecontainer
@@ -548,7 +568,7 @@ class Web(unittest.TestCase):
         self.assertEqual(self.request("POST", "/%s/api/picture?u=x&s=120" % KEY, small)[0].status, 400)
         self.assertEqual(self.request("POST", picture, small)[0].status, 204)
         r, data = self.request("GET", icon)
-        self.assertEqual((data, r.getheader("Cache-Control")), (small, "private, max-age=604800"))
+        self.assertEqual((data, r.getheader("Cache-Control")), (small, "private, max-age=86400"))
         self.assertEqual(self.request("POST", picture, small)[0].status, 400)    # it fits already
 
     def test_save_export(self):
@@ -944,6 +964,32 @@ class Web(unittest.TestCase):
         self.assertEqual(self.watch_through([0.5, 0.06, 0.06], lambda w: True)[1], [])
         # No stop, no page opened.
         self.assertEqual(self.watch_through([0.06, 0.06], lambda w: True, asked=now - 60)[1], [])
+
+    def test_a_page_its_module_ended(self):
+        # A shown page that falls silent as a program works is gone, and is loaded again once; one in the background
+        # is only stopped, and one with no program is left alone.
+        now = time.time()
+        for program, hidden, silent, lost in ((True, 0, 0.1, True), (True, now + 9, 0.1, False), (True, 0, 60, False),
+                                              (False, 0, 0.1, False)):
+            at = type("Run", (), {"lost": False})() if program else None
+            with patch.object(self.app, "program", at), patch.object(self.app, "hidden_at", hidden), \
+                    patch.object(web.Web, "silent", silent), patch.object(web.Web, "shown_at", now, create=True):
+                shown = lambda w: setattr(w, "shown_at", now) or True
+                opened = self.watch_through([0.12] * 4, shown, asked=now)[1]
+            self.assertEqual((len(opened), bool(at and at.lost)), (int(lost), lost))
+
+    def test_a_module_from_files(self):
+        from baristore import modules
+        import test_modules
+        post = lambda body: self.request("POST", "/%s/api/module" % KEY, body)
+        r, data = post(test_modules.package(news=[{"title": "x", "body": "y"}]))
+        answer = json.loads(data)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["preview"]["manifest"]["name"], "Notes")
+        self.assertEqual(json.loads(post(b"not a zip")[1])["ok"], False)
+        with patch.object(modules, "PACK", 100):
+            self.assertEqual(post(bytes(200))[0].status, 413)
+        self.app.modules.pending.clear()
 
     def test_a_blank_page_loaded_again_by_the_bridge(self):
         # With the bridge, in its own web view (no history entry), and only while a-Shell shows it.

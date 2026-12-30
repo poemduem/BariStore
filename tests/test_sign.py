@@ -1,7 +1,6 @@
 """Code signing: one-pass signatures (sizes, page hashes, special slots, a
 CMS OpenSSL verifies), a whole app signed and packed and signed again, the
-icon a picture becomes, PKCS#12 with OpenSSL both ways, DER, and (with
-BARISTORE_RUST) the same IPA signed by the Rust build (tag v1.2.4) for comparison."""
+icon a picture becomes, PKCS#12 with OpenSSL both ways, and DER."""
 
 import hashlib
 import io
@@ -16,7 +15,7 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import helpers  # noqa: E402
-from helpers import armv7, blob_at, fat, identity, macho, make_ipa, scratch
+from helpers import armv7, blob_at, fat, identity, macho, make_ipa, scratch, watch_macho
 
 from baristore import der
 from baristore.sign import bundle, codesign, p12
@@ -42,9 +41,10 @@ def assert_pages(test, signed, name):
         cd = blob_at(m, 0)
         test.assertIsNotNone(cd, "%s is not signed" % name)
         hashes, pages, limit = (struct.unpack_from(">I", cd, o)[0] for o in (16, 28, 32))
-        test.assertEqual(pages, (limit + codesign.PAGE - 1) // codesign.PAGE, name)
+        size = 1 << (12 if codesign.is_arm64_32(m) else 14)
+        test.assertEqual((1 << cd[39], pages), (size, (limit + size - 1) // size), name)
         for i in range(pages):
-            page = m[i * codesign.PAGE:min((i + 1) * codesign.PAGE, limit)]
+            page = m[i * size:min((i + 1) * size, limit)]
             test.assertEqual(cd[hashes + i * 32:hashes + i * 32 + 32], hashlib.sha256(page).digest(),
                              "%s page %d" % (name, i))
 
@@ -103,7 +103,70 @@ class CodeSign(unittest.TestCase):
         for refused in (fat(armv7(), armv7()), armv7()):
             with self.assertRaises(codesign.SignError) as e:
                 codesign.sign_macho(refused, target, self.id)
-            self.assertEqual(str(e.exception), "this IPA contains a 32-bit binary; iOS 27 cannot run it")
+            self.assertEqual(str(e.exception), "this IPA contains a 32-bit binary; iOS cannot run it")
+
+    def test_the_watch_s_code(self):
+        """Pull request 134: arm64_32, which an Apple Watch Series 4 to 8 or SE runs alone, is signed as the arm64 slice
+        beside it, thin too; its 32-bit header, segments and commands stay whole."""
+        target, came = codesign.Target("com.a.watch", {"get-task-allow": True}, b"info", b"resources"), watch_macho(0x8000)
+        signed = codesign.sign_macho(fat(came, macho(0x8000), armv7()), target, self.id)
+        slices = codesign.fat_slices(signed)
+        self.assertEqual([s[0] for s in slices], [codesign.CPU_ARM64_32, 0x0100000C])
+        assert_pages(self, signed, "W")
+        watch = signed[slices[0][2]:slices[0][2] + slices[0][3]]
+        for m in (watch, codesign.sign_macho(came, target, self.id), codesign.sign_macho(watch, target, self.id)):
+            assert_pages(self, m, "W")
+            thin = codesign.Thin(m, len(m))
+            _, at, size = thin.signature
+            self.assertEqual((at, at + size), (len(came), len(m)))
+            self.assertEqual(thin.linkedit.fileoff + thin.linkedit.filesize, len(m))
+            self.assertGreaterEqual(thin.linkedit.vmsize, thin.linkedit.filesize)
+            self.assertEqual((thin.uuid, thin.loads(), thin.encrypted()), ("AB" * 16, ["/usr/lib/libSystem.B.dylib"], False))
+            self.assertEqual(m[0x1000:len(came)], came[0x1000:])
+            self.assertEqual(plistlib.loads(codesign.entitlements_in(m[at:])), {"get-task-allow": True})
+        self.assertEqual(len(codesign.sign_macho(watch, target, self.id)), len(watch))
+
+    def test_a_signature_left_badly(self):
+        """Issue 133: a plugin's library whose signature is not its end (bytes after it, a wrong length, none where the
+        command says one is, cut off) is signed; nothing a load command names is lost, and a cut file is refused."""
+        target = codesign.Target("WCDuoStyle.dylib")
+        good = codesign.sign_macho(macho(0x8000), target, self.id)
+        command, at, size = codesign.Thin(good, len(good)).signature
+        linkedit = codesign.Thin(good, len(good)).linkedit
+
+        def changed(data, *values):
+            data = bytearray(data)
+            for offset, kind, value in values:
+                struct.pack_into(kind, data, offset, value)
+            return bytes(data)
+        longer = (linkedit.cmd_offset + 48, "<Q", linkedit.filesize + 16)
+        for name, bad in (("bytes after it", good + bytes(16)), ("bytes after it, in __LINKEDIT", changed(good + bytes(16), longer)),
+                          ("shorter than it is", changed(good, (command + 12, "<I", size - 8))),
+                          ("longer than it is", changed(good, (command + 12, "<I", size + 8))),
+                          ("cut off", good[:at + 100]), ("taken off", good[:at])):
+            with self.subTest(name):
+                self.assertEqual(codesign.sign_macho(bad, target, self.id)[:at], good[:at])
+        for bad in (changed(good, (command + 8, "<Q", 0)), changed(good, (command + 8, "<Q", 0)) + bytes(16),
+                    macho(0x8000) + bytes(16)):
+            signed = codesign.sign_macho(bad, target, self.id)
+            assert_pages(self, signed, "empty")
+            thin = codesign.Thin(signed, len(signed))
+            self.assertEqual(sum(thin.signature[1:]), len(signed))
+        # A symbol table behind the old signature stays, and so does what stands before it.
+        symbols = macho(0x8000)
+        n = codesign._le32(symbols, 20)
+        symbols = changed(symbols, (16, "<I", 3), (20, "<I", n + 24), (32 + n, "<I", 2), (36 + n, "<I", 24),
+                          (40 + n, "<I", 0x8000), (44 + n, "<I", 4), (48 + n, "<I", 0xBFF0), (52 + n, "<I", 16))
+        signed = codesign.sign_macho(symbols, target, self.id)
+        self.assertEqual(codesign.Thin(signed, len(signed)).named, 0xC000)
+        self.assertEqual(codesign.Thin(signed, len(signed)).signature[1], 0xC000)
+        command = codesign.Thin(signed, len(signed)).signature[0]
+        early = codesign.sign_macho(changed(signed, (command + 8, "<I", 0x9000)), target, self.id)
+        self.assertEqual(early[0x8000:0xC000], signed[0x8000:0xC000])
+        assert_pages(self, early, "behind")
+        for cut in (symbols[:0xBFF8], signed[:0xBFF8], macho(0x8000)[:0xB000]):
+            with self.assertRaisesRegex(codesign.SignError, "ends early"):
+                codesign.sign_macho(cut, target, self.id)
 
     def test_der_entitlements(self):
         ent = {"b": True, "a": "x", "n": 3, "l": ["p", False], "d": {"z": 1}}
@@ -195,6 +258,45 @@ class Bundles(unittest.TestCase):
             self.assertEqual(read("Payload/A.app/res.txt"), b"resource" * 5000)
         helpers.rmtree(d)
 
+    def test_an_app_with_a_watch_app_and_a_badly_signed_plugin(self):
+        """Pull request 134 and issue 133, through the whole signing: arm64_32 kept thin and in a fat binary, a library
+        whose signature is not its end signed, then all of it signed again."""
+        watch, d = "Payload/A.app/Watch/W.app", scratch("watch")
+        target = codesign.Target("x.dylib")
+        make_ipa(os.path.join(d, "in.ipa"), [
+            ("Payload/A.app/Info.plist", info("com.a", "A"), 0o644), ("Payload/A.app/A", macho(0x8000), 0o755),
+            ("Payload/A.app/Frameworks/x.dylib", codesign.sign_macho(macho(0x8000), target, self.id) + bytes(16), 0o755),
+            (watch + "/Info.plist", info("com.a.watch", "W", {"WKWatchKitApp": True, "WKCompanionAppBundleIdentifier": "com.a"}), 0o644),
+            (watch + "/W", fat(watch_macho(0x8000), macho(0x8000)), 0o755),
+            (watch + "/Frameworks/y.dylib", watch_macho(0x8000), 0o755)])
+        plan = bundle.Plan(self.id, {n: bundle.Signing(i, b"profile", {"application-identifier": "T." + i})
+                                     for n, i in (("Payload/A.app", "com.a.T"), (watch, "com.a.T.watch"))})
+        for source, out in (("in.ipa", "out.ipa"), ("out.ipa", "twice.ipa")):
+            ipa = bundle.Ipa(os.path.join(d, source))
+            ipa.write(bundle.sign(ipa, plan, os.path.join(d, out)))
+            with zipfile.ZipFile(os.path.join(d, out)) as z:
+                self.assertIsNone(z.testzip())
+                w = z.read(watch + "/W")
+                slices = codesign.fat_slices(w)
+                self.assertEqual([s[0] for s in slices], [codesign.CPU_ARM64_32, 0x0100000C])
+                for s in slices:
+                    assert_pages(self, w[s[2]:s[2] + s[3]], out)
+                assert_pages(self, z.read(watch + "/Frameworks/y.dylib"), out)
+                assert_pages(self, z.read("Payload/A.app/Frameworks/x.dylib"), out)
+
+    def test_finder_data_is_left_out(self):
+        """Issue 135: iOS took PlugIns/._W.appex for an extension. A file of the app's own that is only named so stays."""
+        d, double = scratch("finder"), b"\0\5\x16\7\0\2\0\0Mac OS X        "
+        make_ipa(os.path.join(d, "in.ipa"), [
+            ("Payload/._A.app", double, 0o644), ("Payload/A.app/Info.plist", info("com.a", "A"), 0o644),
+            ("Payload/A.app/A", macho(0x8000), 0o755), ("Payload/A.app/._A", double, 0o644),
+            ("Payload/A.app/PlugIns/._W.appex", double, 0o644), ("Payload/A.app/._own", b"text", 0o644),
+            ("Payload/A.app/PlugIns/W.appex/Info.plist", info("com.a.w", "W"), 0o644),
+            ("Payload/A.app/PlugIns/W.appex/W", macho(0x8000), 0o755)])
+        ipa = bundle.Ipa(os.path.join(d, "in.ipa"))
+        self.assertEqual((ipa.left_out, [n for n in ipa.order if "._" in n]), (3, ["Payload/A.app/._own"]))
+        self.assertEqual([b.dir for b in ipa.bundles()], ["Payload/A.app", "Payload/A.app/PlugIns/W.appex"])
+
     def test_sinf_paths_of_missing_bundles(self):
         """SC_Info/Manifest.plist keeps only the FairPlay files the IPA has
         (AltStore's and SideStore's removeMissingAppExtensionReferences): an
@@ -235,6 +337,125 @@ class Bundles(unittest.TestCase):
                 res = plistlib.loads(z.read("Payload/A.app/_CodeSignature/CodeResources"))
                 self.assertEqual(res["files2"]["SC_Info/Manifest.plist"]["hash2"], hashlib.sha256(data).digest())
         helpers.rmtree(d)
+
+    def sign_files(self, files, new=None, change=lambda z: None):
+        """The signed IPA of `files` as a ZipFile; `new`: identifiers by folder."""
+        d = scratch("one")
+        self.addCleanup(helpers.rmtree, d)
+        src, out = os.path.join(d, "in.ipa"), os.path.join(d, "out.ipa")
+        make_ipa(src, files)
+        change(src)
+        ipa = bundle.Ipa(src)
+        ipa.write(bundle.sign(ipa, bundle.Plan(self.id, {
+            k: bundle.Signing(v, b"profile", {"application-identifier": "T." + v})
+            for k, v in (new or {"Payload/A.app": "com.a.T"}).items()}), out))
+        z = zipfile.ZipFile(out)
+        self.addCleanup(z.close)
+        return z
+
+    def test_watch_apps_follow_the_new_identifiers(self):
+        """Pull request 93: a watch app names its iPhone app and its extension names the watch app, by the
+        identifiers they have now, also in an IPA another tool signed and left with the old ones."""
+        app, watch = "Payload/A.app", "Payload/A.app/Watch/W.app"
+        ext, widget = watch + "/PlugIns/E.appex", app + "/PlugIns/P.appex"
+        new = {app: "com.a.T", watch: "com.a.T.watch", ext: "com.a.T.watch.ext", widget: "com.a.T.widget"}
+        for named in ("com.a", "com.older"):
+            extra = {app: {}, widget: {"NSExtension": {"NSExtensionAttributes": {"Kind": "x"}}},
+                     watch: {"WKWatchKitApp": True, "WKCompanionAppBundleIdentifier": named},
+                     ext: {"NSExtension": {"NSExtensionAttributes": {"WKAppBundleIdentifier": named + ".watch"}}}}
+            files = []
+            for d, more in extra.items():
+                files += [(d + "/Info.plist", info(new[d].replace(".T", ""), "X", more), 0o644), (d + "/X", macho(0x8000), 0o755)]
+            z = self.sign_files(files, new)
+            read = {d: plistlib.loads(z.read(d + "/Info.plist")) for d in extra}
+            self.assertEqual({d: p["CFBundleIdentifier"] for d, p in read.items()}, new)
+            self.assertEqual(read[watch]["WKCompanionAppBundleIdentifier"], "com.a.T")
+            self.assertEqual(read[ext]["NSExtension"]["NSExtensionAttributes"], {"WKAppBundleIdentifier": "com.a.T.watch"})
+            self.assertEqual(read[widget]["NSExtension"], extra[widget]["NSExtension"])
+            self.assertNotIn("WKCompanionAppBundleIdentifier", read[app])
+            sealed = plistlib.loads(z.read(ext + "/_CodeSignature/CodeResources"))
+            self.assertEqual(sealed["files"]["Info.plist"], hashlib.sha1(z.read(ext + "/Info.plist")).digest())
+
+    def test_a_watch_app_iOS_would_refuse(self):
+        """EeveeSpotify, 1.6.4: Remove extensions left the watch app, whose Siri extension iOS refuses beside an
+        app without one."""
+        app, watch = "Payload/A.app", "Payload/A.app/Watch/W.app"
+        siri = lambda *i: {"NSExtension": {"NSExtensionPointIdentifier": "com.apple.intents-service",
+                                           "NSExtensionAttributes": {"IntentsSupported": list(i)}}}
+        widget = {"NSExtension": {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"}}
+
+        def ipa(more):
+            files = []
+            for i, (d, extra) in enumerate(more.items()):
+                files += [(d + "/Info.plist", info("com.a.%d" % i, "X", extra), 0o644), (d + "/X", macho(0x8000), 0o755)]
+            d = scratch("watch")
+            self.addCleanup(helpers.rmtree, d)
+            make_ipa(os.path.join(d, "in.ipa"), files)
+            return bundle.Ipa(os.path.join(d, "in.ipa"))
+        dirs = lambda i: {b.dir for b in i.bundles()}
+        mine, theirs, clock = app + "/PlugIns/S.appex", watch + "/PlugIns/S.appex", watch + "/PlugIns/C.appex"
+        full = {app: {}, mine: siri("Play", "Add"), watch: {}, theirs: siri("Play"), clock: widget}
+        one = ipa(dict(full, **{app + "/com.apple.WatchPlaceholder/P.app": {}}))
+        self.assertEqual(bundle.extension_counts(list(one.files)), (5, 5))
+        self.assertEqual(one.drop_extensions(), 10)
+        self.assertEqual((dirs(one), set(one.files)), ({app}, {app + "/Info.plist", app + "/X"}))
+        self.assertEqual(one.drop_unmatched_watch_siri(), [])
+        # Kept, and iOS takes it as it is: a subset, by an extension or the app's own list, or no Siri at all.
+        for more in (full, {app: {"INIntentsSupported": ["Play"]}, watch: {}, theirs: siri("Play")},
+                     {app: {}, watch: {}, clock: widget}):
+            one = ipa(more)
+            self.assertEqual((one.drop_unmatched_watch_siri(), dirs(one)), ([], set(more)))
+        # The app's Siri extension gone, or without one of the intents: the watch app stays without its own.
+        for more in ({k: v for k, v in full.items() if k != mine}, dict(full, **{theirs: siri("Play", "Call")}),
+                     dict(full, **{mine: widget, theirs: siri()})):
+            one = ipa(more)
+            self.assertEqual((one.drop_unmatched_watch_siri(), dirs(one)), ([watch], set(more) - {theirs}))
+        one = ipa({app: {}, watch: {"INIntentsSupported": ["Play"], "WKWatchKitApp": True}})
+        self.assertEqual(one.drop_unmatched_watch_siri(), [watch])
+        kept = next(b for b in one.bundles() if b.dir == watch).info
+        self.assertEqual(("INIntentsSupported" in kept, kept["WKWatchKitApp"]), (False, True))
+
+    def test_background_tasks_keep_their_names(self):
+        tasks = ["com.a.refresh", "com.a-sync", "my.com.a", "com.a", "other"]
+        z = self.sign_files([("Payload/A.app/Info.plist", info("com.a", "A", {"BGTaskSchedulerPermittedIdentifiers": tasks}), 0o644),
+                             ("Payload/A.app/A", macho(0x8000), 0o755)])
+        self.assertEqual(plistlib.loads(z.read("Payload/A.app/Info.plist"))["BGTaskSchedulerPermittedIdentifiers"],
+                         tasks + ["com.a.T.refresh", "com.a.T-sync", "my.com.a.T", "com.a.T"])
+
+    def test_files_that_only_look_like_code(self):
+        """A Java class, an object file and a dSYM's are sealed as any other file; no file is left without a mode;
+        names in UTF-8 whose flag was left out are read as UTF-8."""
+        obj = bytearray(macho(0x8000))
+        obj[12:16] = struct.pack("<I", 1)
+        odd = {"Main.class": b"\xca\xfe\xba\xbe\0\0\0\x34" + b"j" * 40, "x.o": bytes(obj), "Şarkı.txt": b"song"}
+
+        def unflag(src):
+            with open(src, "rb") as f:
+                data = bytearray(f.read())
+            name = "Payload/A.app/Şarkı.txt".encode()
+            for sig, flags, at in ((b"PK\x03\x04", 6, 30), (b"PK\x01\x02", 8, 46)):
+                k = data.index(name)
+                while data[k - at:k - at + 4] != sig:
+                    k = data.index(name, k + 1)
+                data[k - at + flags + 1] &= ~8
+                if at == 46:
+                    data[k - at + 38:k - at + 42] = bytes(4)      # and packed without modes
+            with open(src, "wb") as f:
+                f.write(data)
+        z = self.sign_files([("Payload/A.app/Info.plist", info("com.a", "A"), 0o644), ("Payload/A.app/A", macho(0x8000), 0o755)]
+                            + [("Payload/A.app/" + n, d, 0o644) for n, d in odd.items()], change=unflag)
+        sealed = plistlib.loads(z.read("Payload/A.app/_CodeSignature/CodeResources"))["files"]
+        for n, d in odd.items():
+            self.assertEqual(z.read("Payload/A.app/" + n), d, n)
+            self.assertEqual(sealed[n], hashlib.sha1(d).digest(), n)
+            self.assertEqual(z.getinfo("Payload/A.app/" + n).external_attr >> 16 & 0o777, 0o644, n)
+
+    def test_extensions_never_share_an_identifier(self):
+        from baristore import install
+        b = lambda d, i: bundle.Bundle(d, bundle.APP, i, "", "", "", {})
+        main = b("A.app", "com.new")
+        ids = install.identifiers([main, b("A.app/a", "com.old.share.ui"), b("A.app/b", "com.old.action.ui")], main, "com.new.T")
+        self.assertEqual(sorted(ids.values()), ["com.new.T", "com.new.T.ui", "com.new.T.ui2"])
 
     def test_own_keychain_groups(self):
         """The keychain access groups a bundle came signed with join the
@@ -286,62 +507,13 @@ class Bundles(unittest.TestCase):
             ("Payload/A.app/Frameworks/F.framework/Info.plist", info("com.f", "F"), 0o644),
         ])
         p = bundle.peek(path)
-        self.assertEqual((p.name, p.id, p.version, p.extensions, p.removable), ("Ä", "com.a", "2.1", 2, 1))
+        self.assertEqual((p.name, p.id, p.version, p.extensions, p.removable), ("Ä", "com.a", "2.1", 2, 2))
         junk = os.path.join(d, "junk.ipa")
         with open(junk, "wb") as f:
             f.write(os.urandom(300000))
         with self.assertRaises(bundle.BundleError) as e:
             bundle.peek(junk)
         self.assertEqual(str(e.exception), "This file is not an IPA.")
-        helpers.rmtree(d)
-
-    @unittest.skipUnless(helpers.RUST, "BARISTORE_RUST (rootshell's debug build) not set")
-    def test_same_code_pages_as_main(self):
-        """The IPA signed here and by the Rust build (`dev sign`): the same
-        bundles, and every binary's code pages hash the same past the first
-        (which holds the load commands, whose signature size depends on how
-        each writes its plists)."""
-        d = scratch("rust")
-        files = [
-            ("Payload/A.app/Info.plist", info("com.a", "A"), 0o644),
-            ("Payload/A.app/A", macho(0x30000), 0o755),
-            ("Payload/A.app/Frameworks/libx.dylib", macho(0xC000), 0o755),
-            ("Payload/A.app/PlugIns/W.appex/Info.plist", info("com.a.w", "W"), 0o644),
-            ("Payload/A.app/PlugIns/W.appex/W", macho(0x10000), 0o755),
-        ]
-        src = os.path.join(d, "in.ipa")
-        make_ipa(src, files)
-        ident, key_pem, cert = identity()
-        pk8 = os.path.join(d, "k.pk8")
-        subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", key_pem, "-outform", "DER", "-out", pk8],
-                       check=True)
-        rust_out = os.path.join(d, "rust.ipa")
-        r = subprocess.run([helpers.RUST, "dev", "sign", src, rust_out, cert, pk8, "TEAMID1234"],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        ipa = bundle.Ipa(src)
-        plan = bundle.Plan(ident)
-        for b in ipa.bundles():
-            if b.kind != bundle.FRAMEWORK:
-                new = "%s.TEAMID1234" % b.id
-                plan.bundles[b.dir] = bundle.Signing(new, b"profile", {
-                    "application-identifier": "TEAMID1234." + new,
-                    "com.apple.developer.team-identifier": "TEAMID1234", "get-task-allow": True})
-        py_out = os.path.join(d, "py.ipa")
-        ipa.write(bundle.sign(ipa, plan, py_out))
-        with zipfile.ZipFile(rust_out) as zr, zipfile.ZipFile(py_out) as zp:
-            self.assertEqual(sorted(zr.namelist()), sorted(zp.namelist()))
-            for name in ("Payload/A.app/A", "Payload/A.app/Frameworks/libx.dylib",
-                         "Payload/A.app/PlugIns/W.appex/W"):
-                a, b = zr.read(name), zp.read(name)
-                cda, cdb = blob_at(a, 0), blob_at(b, 0)
-                pages = lambda cd: [cd[struct.unpack_from(">I", cd, 16)[0] + i * 32:][:32]
-                                    for i in range(struct.unpack_from(">I", cd, 28)[0])]
-                self.assertEqual(pages(cda)[1:], pages(cdb)[1:], name)
-                self.assertEqual(cda[:8][:4], cdb[:4])
-                ia, ib = plistlib.loads(zr.read("Payload/A.app/Info.plist")), plistlib.loads(
-                    zp.read("Payload/A.app/Info.plist"))
-                self.assertEqual(ia, ib)
         helpers.rmtree(d)
 
 

@@ -8,8 +8,13 @@ const srcHost = (url) => url.replace(/^https?:\/\//, "");
 const offlineText = () => t("a-Shell cannot reach the internet. Check Wi-Fi and the VPN.");
 const offlineNow = () => !S?.refreshing && C.offline === true;
 const srcHit = (s, q) => !q || s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q);
+/** A source's icon: BariStore's logo for its own; else the picture the source names, over the glyph tile that shows
+ *  while it loads and stays when it fails or there is none. Greyed when turned off, marked when in error. */
 function srcIcon(s) {
-  return s.own ? `<img class="sq" src="logo.png" alt="">` : sq("layers", s.off ? COLOURS.grey : s.error ? COLOURS.orange : COLOURS.indigo);
+  if (s.own) return `<img class="sq" src="logo.png" alt="">`;
+  const tile = sq("layers", s.off ? COLOURS.grey : s.error ? COLOURS.orange : COLOURS.indigo), img = iconUrl(s.icon);
+  if (!img || picFailed(img)) return tile;
+  return `<span class="sq srcpic${s.off ? " off" : ""}">${tile}${pic(img)}${!s.off && s.error ? `<span class="srcwarn">${ic("warn")}</span>` : ""}</span>`;
 }
 /** A source's row: its handle (to drag it) when `grip`, swiped toward its start for its buttons. */
 function srcRow(s, grip) {
@@ -36,6 +41,13 @@ function srcList(p) {
       ${foot(t("A disabled source stays here: it is not read and its apps are not shown. + enables it again."))}` : ""}
     ${suggested ? `${lab(t("Suggested"))}<div class="card ics">${suggested}</div>` : ""}`;
 }
+/** Why no source could be read, each reason once with the sources it is for. */
+function srcErrors() {
+  if (offlineNow()) return offlineText();
+  const by = new Map();
+  for (const s of C.sources) if (!s.off && s.error) by.set(s.error, [...(by.get(s.error) || []), s.name]);
+  return [...by].map(([error, names]) => `${names.map(esc).join(", ")}: ${esc(tr(error))}`).join("<br>");
+}
 VIEWS.sources = (p) => pageHtml(t("Sources"), `
     ${C.sources.length + activeModules("featured").length > 1 ? `<label class="searchbox">${ic("search")}<input type="search" autocomplete="off" autocorrect="off" spellcheck="false"
       placeholder="${t("Search sources")}" value="${esc(p.q || "")}" oninput="cur().q = this.value; morph($('#srclist'), srcList(cur()))"></label>` : ""}
@@ -55,7 +67,7 @@ function sourceApps(url) {
 function sourceRows(p) {
   const found = sourceApps(p.url).filter((x) => matches(x.a, p.q));
   return found.length ? `<div class="card">${batched(found, p, ({ a, i, name }) => lockup(a, { i, name,
-      sub: [a.versions[i].version, a.developer].filter(Boolean).join(" · ") }))}</div>`
+      sub: [a.versions[i].version, asShown(a, i).developer].filter(Boolean).join(" · ") }))}</div>`
     : `<div class="empty">${S.refreshing ? t("Loading sources…") : p.q ? t("No apps match.") : t("No apps.")}</div>`;
 }
 async function moveSource(delta) {

@@ -194,7 +194,7 @@ class Enterprise(unittest.TestCase):
         real = services.install, services.installed_apps
         self.addCleanup(lambda: (setattr(services, "install", real[0]), setattr(services, "installed_apps", real[1]),
                                  install.save_installed([])))
-        services.install = lambda session, path, status: device.__setitem__(bundle.peek(path).id,
+        services.install = lambda session, path, status, licence=None: device.__setitem__(bundle.peek(path).id,
                                                                             bundle.peek(path).name)
         services.installed_apps = lambda session: [{"CFBundleIdentifier": k, "CFBundleName": v}
                                                    for k, v in device.items()]
@@ -235,6 +235,14 @@ class Enterprise(unittest.TestCase):
         self.assertEqual(device["com.c.ENTTEAM123"], "C")
         self.assertEqual(sorted(x.bundle_id for x in install.installed()),
                          ["com.a.ENTTEAM123", "com.b.ENTTEAM123", "com.c.ENTTEAM123"])
+        # A copy picked on the app's page (Replace) is updated in place, and stays in My Apps.
+        entry = install.Installed(original_id="com.a", name="A", version="2.0", ipa_path="x")
+        reuse = app_mod.replacing(entry, install.Reuse("com.a.ENTTEAM123"))
+        j = job()
+        done = store.sign_and_install(j, app_ipa("com.a", "A"), install.Options(False, False, ""), reuse, entry)
+        self.assertNotIn("old copy", done)
+        self.assertEqual((j.moved, [x.version for x in install.installed() if x.bundle_id == "com.a.ENTTEAM123"]),
+                         ([], ["2.0"]))
 
 
 class Certificates(unittest.TestCase):
@@ -283,7 +291,7 @@ class Certificates(unittest.TestCase):
         self.addCleanup(lambda: (setattr(services, "install", real[0]), setattr(services, "installed_apps", real[1]),
                                  install.save_installed([])))
         installed = []
-        services.install = lambda session, path, status: installed.append(bundle.peek(path).id)
+        services.install = lambda session, path, status, licence=None: installed.append(bundle.peek(path).id)
         services.installed_apps = lambda session: [{"CFBundleIdentifier": "com.a", "CFBundleName": "A"}]
         store = app_mod.App()
         store.device = lambda wait=True: None
@@ -347,6 +355,50 @@ class Certificates(unittest.TestCase):
             self.assertIn(b"Ext com.a.*", z.read("Payload/A.app/PlugIns/W.appex/embedded.mobileprovision"))
         enterprise.remove_extension_profile(ent.serial, "com.a.widget")
         self.assertEqual([p.app_id for p in enterprise.load(ent.serial).extensions], ["com.a.*"])
+
+    def test_a_tvos_profile_signs_for_an_apple_tv(self):
+        """Issue 129: kept beside this device's profile, asked for no UDID of this device, used on that Apple TV alone."""
+        tv = "00008110-00TV"
+        ent = enterprise.save(self.p12, "secret", profile(self.cert, Platform=["iOS"]), UDID)
+        with self.assertRaisesRegex(enterprise.EnterpriseError, "no profile for this Apple TV"):
+            ent.for_tv(tv)
+        soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)
+
+        def tvos(app_id, devices=(tv,), **change):
+            return profile(self.cert, **dict(dict(
+                Name="TV " + app_id, Platform=["tvOS"], ProvisionsAllDevices=False, ProvisionedDevices=list(devices),
+                ExpirationDate=soon, Entitlements={"application-identifier": "ENTTEAM123." + app_id,
+                                                   "com.apple.developer.team-identifier": "ENTTEAM123"}), **change))
+        with self.assertRaisesRegex(enterprise.EnterpriseError, "is for an Apple TV"):
+            enterprise.save(self.p12, "secret", tvos("*"), UDID)
+        add = lambda data, *tvs: enterprise.add_extension_profile(ent.serial, data, UDID, tvs)
+        for data, words in ((tvos("*", ["x"]), "your Apple TV"), (tvos("*", TeamIdentifier=["OTHER12345"]), "another team"),
+                            (tvos("*", ExpirationDate=datetime.datetime(2020, 1, 1)), "expired")):
+            with self.assertRaisesRegex(enterprise.EnterpriseError, words):
+                add(data, tv)
+        enterprise.add_extension_profile(ent.serial, profile(self.cert, Name="Ext", Platform=["iOS"]), UDID)
+        for app_id in ("com.a.*", "*", "com.a.topshelf"):
+            add(tvos(app_id), tv.lower())
+        add(tvos("org.*", ["another"]))       # none paired yet: taken as it is
+        kept = enterprise.load(ent.serial)
+        self.assertEqual([p.app_id for p in kept.extensions], ["*"])
+        self.assertEqual([p.app_id for p in kept.tv_profiles], ["com.a.topshelf", "com.a.*", "org.*", "*"])
+        self.assertGreater(kept.json()["expires"], soon.timestamp() + 3600, "an Apple TV's profile ends nothing here")
+        self.assertEqual([(x["app_id"], x["tv"]) for x in kept.json()["extensions"]],
+                         [("*", False), ("com.a.topshelf", True), ("com.a.*", True), ("org.*", True), ("*", True)])
+        there = kept.for_tv(tv)
+        self.assertEqual((there.serial, there.name, there.app_id, [p.app_id for p in there.extensions]),
+                         (kept.serial, kept.name, "*", ["com.a.topshelf", "com.a.*"]))
+        prepared = self.sign(there, install.Options(keep_id=True))
+        self.assertEqual(prepared.expires, int(soon.timestamp()))
+        with zipfile.ZipFile(prepared.path) as z:
+            self.assertIn(b"TV *", z.read("Payload/A.app/embedded.mobileprovision"))
+            self.assertIn(b"TV com.a.*", z.read("Payload/A.app/PlugIns/W.appex/embedded.mobileprovision"))
+        with self.assertRaisesRegex(enterprise.EnterpriseError, "no profile for this Apple TV"):
+            kept.for_tv("a third")
+        enterprise.remove_extension_profile(ent.serial, "*", True)
+        kept = enterprise.load(ent.serial)
+        self.assertEqual(([p.app_id for p in kept.extensions], kept.for_tv(tv).app_id), (["*"], "com.a.*"))
 
     def test_files_looked_at_before_the_password(self):
         enterprise.checked_file("p12", self.p12)

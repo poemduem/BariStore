@@ -3,8 +3,9 @@ the way StikDebug does it over the same pairing and loopback VPN:
 
 1. The Developer Disk Image: on iOS 26.4+ a cryptex, installed through
    cryptexd (`com.apple.security.cryptexd.remote`) with a Cryptex1 ticket
-   Apple's TSS signs for this device. The files come from
-   doronz88/DeveloperDiskImage, as StikDebug downloads them.
+   Apple's TSS signs for this device; before it the image the image mounter
+   takes (mounter.py). The files come from doronz88/DeveloperDiskImage, as
+   StikDebug downloads them.
 2. The app is launched (stopped, when it asks for JIT itself) through
    CoreDevice's app service.
 3. debugserver (`com.apple.internal.dt.remote.debugproxy`, there once the
@@ -15,9 +16,10 @@ the way StikDebug does it over the same pairing and loopback VPN:
    detached at once, which is all JIT needs there.
 
 Protocols read from jkcoxson/idevice (MIT): cryptexd, tss, core_device
-app_service, debug_proxy, heartbeat. Script behaviour from StikDebug (AGPL), not code."""
+app_service, debug_proxy. Script behaviour from StikDebug (AGPL), not code."""
 
 import base64
+import hashlib
 import json
 import os
 import plistlib
@@ -26,14 +28,13 @@ import threading
 import time
 import unicodedata
 import uuid
+from xml.parsers.expat import ExpatError
 
 from .. import ashell, awake, http, state
 from ..log import line as log
-from . import services
 from .xpc import I64, FileTransfer, RemoteXpc
 
-DDI_BASE = ("https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/"
-            "Xcode_iOS_DDI_Cryptex")
+DDI_BASE = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/"
 TSS_URL = "http://gs.apple.com/TSS/controller?action=2"
 CRYPTEXD = "com.apple.security.cryptexd.remote"
 APP_SERVICE = "com.apple.coredevice.appservice"
@@ -114,36 +115,68 @@ def _number(v, key):
     raise JitError("the cryptex identity has no %s" % key)
 
 
-def _manifest(client):
-    path = os.path.join(state.path("ddi"), "BuildManifest.plist")
+MANIFEST = "BuildManifest.plist"
+
+
+class Image:
+    """A disk image to download: its folder in the repository, where its files are kept in ~/.baristore, the build
+    identity of its manifest that names them (`identity(manifest)`), and their keys there."""
+
+    def __init__(self, remote, folder, identity, keys):
+        self.base, self.folder, self.identity, self.keys = DDI_BASE + remote, folder, identity, keys
+
+
+CRYPTEX = Image("Xcode_iOS_DDI_Cryptex", "ddi", cryptex_identity, PAYLOADS)
+
+
+def kept_file(image, name, digest=None):
+    """A disk image file kept in ~/.baristore, else None; a payload only
+    while it is what the manifest signs (`digest`, SHA-384): a download cut
+    short was kept for good before 1.6.4, and JIT failed at every try."""
     try:
-        with open(path, "rb") as f:
+        with open(os.path.join(state.path(image.folder), name), "rb") as f:
             data = f.read()
-        if data:
-            return plistlib.loads(data)
-    except (OSError, plistlib.InvalidFileException):
-        pass
-    return plistlib.loads(_fetch(client, "BuildManifest.plist"))
+    except OSError:
+        return None
+    return data if digest is None or hashlib.sha384(data).digest() == digest else None
 
 
-def ddi_download_size(client):
+def _kept_identity(image):
+    """The identity of the manifest kept, None without a whole one."""
+    try:
+        return image.identity(plistlib.loads(kept_file(image, MANIFEST) or b""))
+    except (ValueError, ExpatError, JitError):
+        return None
+
+
+def _new_identity(client, image):
+    data = _fetch(client, image, MANIFEST)
+    try:
+        return image.identity(plistlib.loads(data))
+    except (ValueError, ExpatError) as e:
+        raise JitError("the disk image's BuildManifest cannot be read: %s" % e) from e
+
+
+def _payloads(image, identity):
+    """[(file name, SHA-384)] of the image's files."""
+    out = []
+    for key in image.keys:
+        name, digest = _payload_name(identity, key), _d(identity, "Manifest", key, "Digest")
+        if not name or not isinstance(digest, bytes):
+            raise JitError("the manifest names no file for %s" % key)
+        out.append((name, digest))
+    return out
+
+
+def ddi_download_size(client, image):
     """How many bytes the disk image still needs to download (0 when it is
     kept already): the manifest, then the size each payload's server gives."""
-    d = state.path("ddi")
-    try:
-        identity = cryptex_identity(_manifest(client))
-    except (http.HttpError, plistlib.InvalidFileException) as e:
-        raise JitError("disk image: %s" % e) from e
     total = 0
-    for key in PAYLOADS:
-        name = _payload_name(identity, key)
-        if not name:
-            continue
-        p = os.path.join(d, name)
-        if os.path.exists(p) and os.path.getsize(p) > 0:
+    for name, digest in _payloads(image, _kept_identity(image) or _new_identity(client, image)):
+        if kept_file(image, name, digest) is not None:
             continue
         try:
-            r = client.head("%s/%s" % (DDI_BASE, name))
+            r = client.head("%s/%s" % (image.base, name))
             r.read()
             total += r.content_length() or 0
         except http.HttpError:
@@ -151,20 +184,12 @@ def ddi_download_size(client):
     return total
 
 
-def _fetch(client, name):
-    """A disk image file, downloaded once and kept in ~/.baristore/ddi."""
-    d = state.path("ddi")
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, name)
+def _fetch(client, image, name):
+    """A disk image file downloaded, and kept in ~/.baristore."""
+    path = os.path.join(state.path(image.folder), name)
+    os.makedirs(state.path(image.folder), exist_ok=True)
     try:
-        with open(path, "rb") as f:
-            data = f.read()
-        if data:
-            return data
-    except OSError:
-        pass
-    try:
-        r = client.get("%s/%s" % (DDI_BASE, name), timeout=900)
+        r = client.get("%s/%s" % (image.base, name), timeout=60)
         if not r.ok:
             r.read()
             raise JitError("disk image download failed: HTTP %d" % r.status)
@@ -178,38 +203,68 @@ def _fetch(client, name):
     return data
 
 
-def ddi_kept():
-    """Whether the disk image's files are all downloaded already (kept in
-    ~/.baristore/ddi): nothing more is downloaded for them."""
-    d = state.path("ddi")
-    try:
-        with open(os.path.join(d, "BuildManifest.plist"), "rb") as f:
-            identity = cryptex_identity(plistlib.loads(f.read()))
-    except (OSError, plistlib.InvalidFileException, JitError):
-        return False
-    names = [_payload_name(identity, key) for key in PAYLOADS]
-    return all(n and os.path.exists(os.path.join(d, n)) and os.path.getsize(os.path.join(d, n)) > 0 for n in names)
+def ddi_kept(image):
+    """Whether the disk image's files are all downloaded already: nothing
+    more is downloaded for them."""
+    identity = _kept_identity(image)
+    return identity is not None and all(kept_file(image, *p) is not None for p in _payloads(image, identity))
 
 
-def ddi_files(client, progress):
-    """The disk image's cryptex identity and payloads (downloaded once)."""
+def ddi_files(client, progress, image):
+    """The disk image's identity and payloads (downloaded once). A payload
+    that is not the kept manifest's (a newer image is out): the manifest
+    again, once."""
     progress("Downloading the developer disk image")
-    identity = cryptex_identity(plistlib.loads(_fetch(client, "BuildManifest.plist")))
-    payloads = []
-    for key in PAYLOADS:
-        name = _payload_name(identity, key)
-        if not name:
-            raise JitError("the manifest names no file for %s" % key)
-        payloads.append(_fetch(client, name))
-    return identity, payloads
+    identity = _kept_identity(image)
+    for fresh in ((False, True) if identity else (True,)):
+        if fresh:
+            identity = _new_identity(client, image)
+        payloads = []
+        for name, digest in _payloads(image, identity):
+            data = kept_file(image, name, digest)
+            if data is None:
+                data = _fetch(client, image, name)
+                if hashlib.sha384(data).digest() != digest:
+                    log("jit: %s is not the manifest's" % name)
+                    break
+            payloads.append(data)
+        else:
+            return identity, payloads
+    raise JitError("The disk image's files do not match. Try again later.")
+
+
+def tss_request(**fields):
+    """What every request to Apple's signing server (TSS) says, and `fields`."""
+    return {"@HostPlatformInfo": "mac", "@VersionInfo": "libauthinstall-1033.0.2",
+            "@UUID": str(uuid.uuid4()).upper(), **fields}
+
+
+def tss_ticket(client, req, *names):
+    """The ticket Apple's signing server answers `req` with, under the first of `names` it has."""
+    try:
+        r = client.post(TSS_URL, headers={"Cache-Control": "no-cache", "Content-type": 'text/xml; charset="utf-8"',
+                                          "User-Agent": "InetURL/1.0"},
+                        body=plistlib.dumps(req, fmt=plistlib.FMT_XML), timeout=60)
+        text = r.text()
+    except http.HttpError as e:
+        raise JitError("Apple's signing server: %s" % e) from e
+    if "REQUEST_STRING=" not in text:
+        raise JitError("Apple's signing server refused the disk image (%s)" % text.split("&REQUEST_STRING=")[0][:200])
+    try:
+        reply = plistlib.loads(text.split("REQUEST_STRING=", 1)[1].encode())
+    except Exception as e:
+        raise JitError("TSS answer: %s" % e) from e
+    for name in names:
+        if isinstance(reply.get(name), bytes):
+            return reply[name]
+    raise JitError("Apple's answer has no ticket")
 
 
 def cryptex_ticket(client, identity, chip, nonce):
     """Apple's Cryptex1 ticket for this device and nonce (TSS)."""
-    req = {"@HostPlatformInfo": "mac", "@VersionInfo": "libauthinstall-1033.0.2",
-           "@UUID": str(uuid.uuid4()).upper(), "@Cryptex1,Ticket": True,
-           "Cryptex1,ChipID": _number(identity.get("Cryptex1,ChipID"), "Cryptex1,ChipID"),
-           "Cryptex1,ProductClass": _number(identity.get("Cryptex1,ProductClass"), "Cryptex1,ProductClass")}
+    req = tss_request(**{
+        "@Cryptex1,Ticket": True, "Cryptex1,ChipID": _number(identity.get("Cryptex1,ChipID"), "Cryptex1,ChipID"),
+        "Cryptex1,ProductClass": _number(identity.get("Cryptex1,ProductClass"), "Cryptex1,ProductClass")})
     for key in ("Cryptex1,Type", "Cryptex1,SubType", "Cryptex1,UseProductClass", "Cryptex1,NonceDomain",
                 "Cryptex1,Version", "Cryptex1,PreauthorizationVersion"):
         if key not in identity:
@@ -233,23 +288,7 @@ def cryptex_ticket(client, identity, chip, nonce):
         if key.startswith("Cryptex1,") and isinstance(entry, dict) and _d(entry, "Info", "Personalize") is True \
                 and "Digest" in entry:
             req[key] = {"Digest": entry["Digest"]}
-    try:
-        r = client.post(TSS_URL, headers={"Cache-Control": "no-cache", "Content-type": 'text/xml; charset="utf-8"',
-                                          "User-Agent": "InetURL/1.0"},
-                        body=plistlib.dumps(req, fmt=plistlib.FMT_XML), timeout=60)
-        text = r.text()
-    except http.HttpError as e:
-        raise JitError("Apple's signing server: %s" % e) from e
-    if "REQUEST_STRING=" not in text:
-        raise JitError("Apple's signing server refused the disk image (%s)" % text.split("&REQUEST_STRING=")[0][:200])
-    try:
-        reply = plistlib.loads(text.split("REQUEST_STRING=", 1)[1].encode())
-    except Exception as e:
-        raise JitError("TSS answer: %s" % e) from e
-    ticket = reply.get("Cryptex1,Ticket") or reply.get("ApImg4Ticket")
-    if not isinstance(ticket, bytes):
-        raise JitError("Apple's answer has no Cryptex1 ticket")
-    return ticket
+    return tss_ticket(client, req, "Cryptex1,Ticket", "ApImg4Ticket")
 
 
 def image_id(identity):
@@ -656,12 +695,10 @@ def _served(gdb, script):
 
 def _serve_on(own, conn, name, serving):
     """Serves on the app's own tunnel (`own`), with what StikDebug keeps for a
-    debug session: the device's heartbeat answered, and a-Shell kept running
+    debug session: a-Shell kept running
     behind the app (silent audio): a request that comes while a-Shell is
     stopped is never answered. `serving()` answers until the app is let go
     of; "detached" or "ended"."""
-    beating = threading.Event()
-    threading.Thread(target=_heartbeat, args=(own, beating), daemon=True, name="heartbeat").start()
     release = awake.hold()
     try:
         how = serving()
@@ -671,17 +708,9 @@ def _serve_on(own, conn, name, serving):
         # app runs on with what it was given.
         log("jit: serving %s ended: %s" % (name, e))
     finally:
-        beating.set()
         release()
         conn.close()
         own.close()
-
-
-def _heartbeat(own, done):
-    try:
-        services.heartbeat(own, done)
-    except Exception as e:
-        log("jit: heartbeat: %s" % e)
 
 
 def enable(session, open_own, bundle_id, name, progress, script, arguments=(), js=None):

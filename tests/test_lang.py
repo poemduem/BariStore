@@ -17,10 +17,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LANG = os.path.join(ROOT, "baristore", "lang")
 # Intl.PluralRules' categories (CLDR) of each language.
 FORMS = {"es": {"one", "many", "other"}, "pt": {"one", "many", "other"}, "fr": {"one", "many", "other"},
-         "tr": {"one", "other"}, "ru": {"one", "few", "many", "other"},
-         "ar": {"zero", "one", "two", "few", "many", "other"}, "zh": {"other"}, "zh-Hant": {"other"}, "ja": {"other"}}
+         "it": {"one", "many", "other"}, "nl": {"one", "other"}, "tr": {"one", "other"}, "ru": {"one", "few", "many", "other"},
+         "ar": {"zero", "one", "two", "few", "many", "other"}, "vi": {"other"}, "zh": {"other"}, "zh-Hant": {"other"}, "ja": {"other"}}
 # Whose nouns change with the count: a count is a set of forms there, never one text.
-INFLECTED = {"es", "pt", "fr", "ru", "ar"}
+INFLECTED = {"es", "pt", "fr", "it", "nl", "ru", "ar"}
 
 
 def page():
@@ -38,7 +38,7 @@ def page_keys(html):
     BariStore's answer has none too)
     (a sheet's title, message and button), and the counts of plural(n, "…")."""
     keys = set()
-    for m in re.finditer(r'(?:(?<![\w.$])t\(|toast\((?:r\.message \|\| )?|\b(?:title|message|ok): )"((?:\\.|[^"\\])*)"', html):
+    for m in re.finditer(r'(?:(?<![\w.$])t\(|toast\((?:r\.message \|\| )?|\b(?:title|message|ok): ?)"((?:\\.|[^"\\])*)"', html):
         keys.add(json.loads('"%s"' % m.group(1)))
     keys.discard("")
     counts = {"{0} " + m.group(1) for m in re.finditer(r'plural\([^,()]+,\s*"([^"]+)"', html)}
@@ -94,7 +94,7 @@ class Catalogs(unittest.TestCase):
             src = f.read()
         body = src[src.index("ENDS = ("):src.index("def ended")]
         titles = {t.replace("%s", "{0}") for t in re.findall(r'"([^"]+)"', body)}
-        self.assertEqual(len(titles), 60, titles)
+        self.assertEqual(len(titles), 63, titles)
         for code, catalog in self.catalogs.items():
             self.assertEqual(sorted(titles - set(catalog)), [], code)
 
@@ -136,7 +136,7 @@ class Catalogs(unittest.TestCase):
                     "Revoke {0} ({1})", "Revoke {0}, until {1} ({2})",
                     "First trust your Apple ID in Settings › General › VPN & Device Management.",
                     "Apple is calling your trusted number: enter the code it reads out.",
-                    "Enter the code Apple texted to your trusted number.", "paired with this device",
+                    "Enter the code Apple texted to your trusted number.",
                     "Nightly builds are pre-release and may be unstable.",
                     "The developers mark this build as outdated and recommend the nightly.",
                     "Sideload apps and refresh them on your device",
@@ -203,6 +203,13 @@ class Catalogs(unittest.TestCase):
                     self.assertEqual(holes(text), want, "%s %s" % (where, form))
                     self.assertEqual(bold(text), bold(key), where)
 
+    def test_whats_new(self):
+        """Every version's news in every language, sentence for sentence."""
+        with open(os.path.join(ROOT, "baristore", "changes.json"), encoding="utf-8") as f:
+            for version, notes in json.load(f).items():
+                self.assertEqual(set(notes), set(self.catalogs) | {"en"}, version)
+                self.assertEqual({len(v) for v in notes.values()}, {len(notes["en"])}, version)
+
     def test_counts(self):
         counted = {k for catalog in self.catalogs.values() for k, v in catalog.items() if isinstance(v, dict)}
         _, counts = page_keys(page())
@@ -234,7 +241,7 @@ class Catalogs(unittest.TestCase):
                     and s not in known and not any(p.match(s) for p in shaped)]
 
         found, left = 0, []
-        for name in ("app", "store", "update", "links", "enterprise"):
+        for name in ("app", "store", "update", "links", "enterprise", "devices"):
             with open(os.path.join(ROOT, "baristore", name + ".py"), encoding="utf-8") as f:
                 tree = ast.parse(f.read())
             texts = []
@@ -245,6 +252,9 @@ class Catalogs(unittest.TestCase):
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                         texts.append((node.lineno, arg.value))
             if name == "app":
+                from baristore.apple import anisette
+                texts += [(0, s) for s in (anisette.NO_ANSWER, anisette.NO_USE, anisette.ALONE_NO_ANSWER,
+                                           anisette.ALONE_NO_USE)]
                 texts += [(node.lineno, node.value.value) for node in tree.body if isinstance(node, ast.Assign)
                           and all(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
                           and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
@@ -301,6 +311,8 @@ class Answers(unittest.TestCase):
         self.assertTrue(texts.sentences("Couldn't pair", "Cancelled.", code="ja").endswith("。"))
         self.assertEqual(texts.language_of(["zh-TW", "en"]), "zh-Hant")
         self.assertEqual(texts.language_of(["de-DE", "tr-TR"]), "tr")
+        self.assertEqual(texts.language_of(["vi-VN", "en"]), "vi")
+        self.assertEqual(texts.tr("2 apps refreshed.", "vi"), "Đã làm mới 2 ứng dụng.")
         self.assertEqual([texts.plural_form("ru", n) for n in (1, 3, 5, 11, 21)], ["one", "few", "many", "many", "one"])
 
     def test_every_answer(self):
