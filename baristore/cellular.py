@@ -231,3 +231,6 @@ def patch_app(app_ns):
     App.online = online
     App.airplane = airplane
     App._cellular_patched = True
+
+    from . import web as _web
+    _web.PAGE_FILES["cellular.js"] = "text/javascript; charset=utf-8"

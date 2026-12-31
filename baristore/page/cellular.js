@@ -21,8 +21,7 @@
           ${navRow("editCellularDelay('cellular_on_delay',1)", "", t("Turn On delay"), esc(onDelay + " s"))}
           <button class="li tap" onclick="resetCellularDefaults()"><span class="grow t center bad">${t("Reset defaults")}</span></button>`}</div>
         ${!set.cellular_refresh ? "" : foot(t("Make two Shortcuts (TurnOffData and TurnOnData) that toggle Cellular Data and open {0}.", APP))}`;
-      const idx = html.lastIndexOf("</div>");
-      return idx >= 0 ? html.slice(0, idx) + extra + html.slice(idx) : html + extra;
+      return html + extra;
     };
   }
 
