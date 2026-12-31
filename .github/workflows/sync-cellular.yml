@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: write
-  issues: write
 
 concurrency:
   group: sync-cellular-${{ github.ref }}
@@ -49,7 +48,7 @@ jobs:
             echo "New upstream commits found: $UPSTREAM_SHA"
           fi
 
-      - name: Merge upstream and preserve Cellular Refresh
+      - name: Merge upstream and re-apply Cellular Refresh overlay
         if: steps.fetch.outputs.up_to_date == 'false'
         id: merge
         run: |
@@ -61,158 +60,79 @@ jobs:
           echo "before_ver=$BEFORE_VER" >> "$GITHUB_OUTPUT"
           echo "upstream_ver=$UPSTREAM_VER" >> "$GITHUB_OUTPUT"
 
-          set +e
-          git merge --no-commit --no-ff FETCH_HEAD
-          MERGE_EXIT=$?
-          set -e
+          # Take upstream cleanly for all upstream-owned files (zero merge conflicts)
+          git merge --no-commit --no-ff -s ort -X theirs FETCH_HEAD || true
 
-          # Auto-resolve trivial baristore/__init__.py, baristore/lang/*.json, and upstream-only workflow conflicts
-          if [ "$MERGE_EXIT" -ne 0 ]; then
-            python3 - <<'PY'
-          import json, subprocess
-
-          CELLULAR_KEYS = [
-              "Cellular refresh",
-              "Automatically toggle mobile data via Shortcuts when off Wi-Fi.",
-              "Turn Off shortcut",
-              "Turn On shortcut",
-              "Turn Off delay",
-              "Turn On delay",
-              "Reset defaults",
-              "Make two Shortcuts (TurnOffData and TurnOnData) that toggle Cellular Data and open {0}.",
-              "Name of the shortcut in the Shortcuts app.",
-              "Seconds to wait after running the shortcut.",
-              "Save",
-          ]
-          UPSTREAM_ONLY = {
-              ".github/workflows/altsource.yml",
-              ".github/workflows/anisette.yml",
-              ".github/workflows/supporters.yml",
-          }
-          conflicts = [f for f in subprocess.check_output(
-              ["git", "diff", "--name-only", "--diff-filter=U"]
-          ).decode().splitlines() if f]
-
-          for path in conflicts:
-              if path == "baristore/__init__.py" or path.startswith("docs/"):
-                  subprocess.check_call(["git", "checkout", "--theirs", path])
-                  subprocess.check_call(["git", "add", path])
-              elif path in UPSTREAM_ONLY:
-                  subprocess.check_call(["git", "rm", "-f", path])
-              elif path.startswith("baristore/lang/") and path.endswith(".json"):
-                  ours = json.loads(subprocess.check_output(["git", "show", f"HEAD:{path}"]).decode("utf-8"))
-                  theirs = json.loads(subprocess.check_output(["git", "show", f"FETCH_HEAD:{path}"]).decode("utf-8"))
-                  for k in CELLULAR_KEYS:
-                      if k in ours and k not in theirs:
-                          theirs[k] = ours[k]
-                  with open(path, "w", encoding="utf-8") as f:
-                      json.dump(theirs, f, ensure_ascii=False, indent=2)
-                      f.write("\n")
-                  subprocess.check_call(["git", "add", path])
-          PY
-            REMAINING="$(git diff --name-only --diff-filter=U)"
-            if [ -z "$REMAINING" ]; then
-              MERGE_EXIT=0
-            fi
-          fi
-
-          # Always keep upstream-only workflows out of the fork
-          for wf in .github/workflows/altsource.yml .github/workflows/anisette.yml .github/workflows/supporters.yml; do
-            if [ -f "$wf" ]; then
-              git rm -f "$wf"
-            fi
+          # Resolve any modify/delete conflicts (e.g. deleted upstream-only workflows)
+          for path in $(git diff --name-only --diff-filter=U); do
+            case "$path" in
+              .github/workflows/*)
+                git rm -f "$path"
+                ;;
+              *)
+                git checkout FETCH_HEAD -- "$path" 2>/dev/null || git rm -f "$path"
+                ;;
+            esac
           done
 
-          if [ "$MERGE_EXIT" -ne 0 ]; then
-            CONFLICTS="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
-            echo "conflict=true" >> "$GITHUB_OUTPUT"
-            echo "conflict_files=$CONFLICTS" >> "$GITHUB_OUTPUT"
-            git merge --abort
-            exit 0
-          fi
+          # Restore pure upstream for hooked files before applying idempotent hooks
+          git checkout FETCH_HEAD -- \
+            baristore/__init__.py \
+            baristore/app.py \
+            baristore/state.py \
+            baristore/page/core.js \
+            baristore/page/options.js \
+            baristore/page/index.html \
+            baristore/lang/
 
-          # Point baristore update at this fork and ensure VERSION strictly advances
-          python3 - "$BEFORE_VER" "$UPSTREAM_VER" "${{ github.repository }}" <<'PY'
-          import re, sys
+          # Restore our self-contained Cellular Refresh files from HEAD
+          git checkout HEAD -- \
+            baristore/cellular.py \
+            baristore/page/cellular.js \
+            scripts/apply_cellular_hooks.py \
+            scripts/sync_cellular.sh \
+            tests/test_cellular.py \
+            .github/workflows/sync-cellular.yml
 
-          before, upstream, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          # Apply minimal hooks, language translations, and strip upstream-only workflows
+          python3 scripts/apply_cellular_hooks.py "$BEFORE_VER" "$UPSTREAM_VER" "${{ github.repository }}"
 
-          def ver_key(v):
-              m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.?(\d+))?$", v.strip())
-              if not m:
-                  return (0, 0, 0, (0, 0))
-              a, b, c, pre = m.groups()
-              return (int(a), int(b), int(c), (0, int(pre)) if pre else (1, 0))
-
-          target = upstream or before
-          if ver_key(target) <= ver_key(before):
-              m = re.match(r"(\d+)\.(\d+)\.(\d+)", before)
-              if m:
-                  a, b, c = map(int, m.groups())
-                  target = f"{a}.{b}.{c + 1}"
-
-          path = "baristore/__init__.py"
-          with open(path, encoding="utf-8") as f:
-              src = f.read()
-          src = re.sub(r'^VERSION = "[^"]+"', f'VERSION = "{target}"', src, count=1, flags=re.M)
-          src = re.sub(r'^REPOSITORY = "[^"]+"', f'REPOSITORY = "{repo}"', src, count=1, flags=re.M)
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(src)
-          print(f"Resolved VERSION={target}, REPOSITORY={repo}")
-          PY
-
-          git add baristore/__init__.py
+          git add -A
           FINAL_VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' baristore/__init__.py)"
           echo "final_ver=$FINAL_VER" >> "$GITHUB_OUTPUT"
-          echo "conflict=false" >> "$GITHUB_OUTPUT"
           git commit -m "Sync upstream BariStore ${UPSTREAM_VER} (${{ steps.fetch.outputs.upstream_short }}) with Cellular Refresh"
 
-      - name: Open issue on merge conflict
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh issue create \
-            --title "Manual merge needed: upstream BariStore ${{ steps.merge.outputs.upstream_ver }} (${{ steps.fetch.outputs.upstream_short }})" \
-            --body "Automatic sync with \`barismd/BariStore\` (${{ steps.fetch.outputs.upstream_short }}) hit merge conflicts in:
-
-          \`${{ steps.merge.outputs.conflict_files }}\`
-
-          Run \`./scripts/sync_cellular.sh\` locally to resolve conflicts, verify tests, and push." || \
-            echo "Could not open issue (issues may be disabled on this fork). Conflicting files: ${{ steps.merge.outputs.conflict_files }}"
-          exit 1
-
       - name: Set up Python 3.13
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
       - name: Run full test suite (latest cryptography)
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         run: |
           pip install -q cryptography pillow
           for t in tests/test_*.py; do python3 -I "$t" || exit 1; done
 
       - name: Run full test suite (a-Shell cryptography 3.4.8)
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         run: |
           python3 -m venv "$RUNNER_TEMP/ashell"
           "$RUNNER_TEMP/ashell/bin/pip" install -q "cryptography==3.4.8" pillow
           for t in tests/test_*.py; do "$RUNNER_TEMP/ashell/bin/python" -I "$t" || exit 1; done
 
       - name: Push synced branch
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         run: git push origin HEAD
 
       - name: Package baristore-cellular.tar.gz
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         run: |
           tar --exclude='__pycache__' --exclude='*.pyc' -czf baristore-cellular.tar.gz baristore
           ls -lh baristore-cellular.tar.gz
 
       - name: Upload tarball artifact
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: baristore-cellular-${{ steps.merge.outputs.final_ver }}
@@ -220,9 +140,10 @@ jobs:
           retention-days: 90
 
       - name: Publish GitHub Release
-        if: steps.fetch.outputs.up_to_date == 'false' && steps.merge.outputs.conflict == 'false'
+        if: steps.fetch.outputs.up_to_date == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           VER="${{ steps.merge.outputs.final_ver }}"
           REPO="${{ github.repository }}"
@@ -235,7 +156,7 @@ jobs:
           \`\`\`
 
           Or update an existing fork install directly inside a-Shell with \`baristore update\`."
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --cleanup-tag --yes
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release delete "$TAG" -R "$REPO" --cleanup-tag --yes
           fi
-          gh release create "$TAG" baristore-cellular.tar.gz --title "BariStore ${VER} (Cellular Refresh)" --notes "$NOTES" --latest
+          gh release create "$TAG" baristore-cellular.tar.gz -R "$REPO" --title "BariStore ${VER} (Cellular Refresh)" --notes "$NOTES" --latest

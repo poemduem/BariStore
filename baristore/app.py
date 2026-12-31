@@ -4056,3 +4056,6 @@ def dir_size(d):
         return sum(os.path.getsize(os.path.join(d, n)) for n in os.listdir(d))
     except OSError:
         return 0
+
+from . import cellular as _cellular
+_cellular.patch_app(globals())

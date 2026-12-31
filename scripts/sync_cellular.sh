@@ -1,11 +1,12 @@
 #!/bin/sh
-# Syncs this BariStore fork with upstream barismd/BariStore while preserving
-# Cellular Refresh, runs available tests, and rebuilds baristore-cellular.tar.gz.
+# Syncs this BariStore fork with upstream barismd/BariStore using the
+# conflict-free Cellular Refresh overlay, runs tests, and rebuilds
+# baristore-cellular.tar.gz.
 #
 # Usage:
 #   ./scripts/sync_cellular.sh [upstream-ref] [fork-repo]
 # Example:
-#   ./scripts/sync_cellular.sh main myuser/BariStore
+#   ./scripts/sync_cellular.sh main poemduem/BariStore
 
 set -eu
 
@@ -33,61 +34,46 @@ if git merge-base --is-ancestor FETCH_HEAD HEAD; then
   echo "Already up to date with upstream ($UPSTREAM_SHORT)."
 else
   echo "Merging upstream $UPSTREAM_VER ($UPSTREAM_SHORT)..."
-  set +e
-  git merge --no-commit --no-ff FETCH_HEAD
-  MERGE_EXIT=$?
-  set -e
+  git merge --no-commit --no-ff -s ort -X theirs FETCH_HEAD || true
 
-  if [ "$MERGE_EXIT" -ne 0 ]; then
-    CONFLICTS="$(git diff --name-only --diff-filter=U)"
-    if [ "$CONFLICTS" = "baristore/__init__.py" ]; then
-      git checkout --theirs baristore/__init__.py
-      git add baristore/__init__.py
-      MERGE_EXIT=0
-    else
-      echo "Merge conflicts require manual resolution in:" >&2
-      echo "$CONFLICTS" >&2
-      exit 1
-    fi
-  fi
+  for path in $(git diff --name-only --diff-filter=U); do
+    case "$path" in
+      .github/workflows/*)
+        git rm -f "$path"
+        ;;
+      *)
+        git checkout FETCH_HEAD -- "$path" 2>/dev/null || git rm -f "$path"
+        ;;
+    esac
+  done
 
-  python3 - "$BEFORE_VER" "$UPSTREAM_VER" "$FORK_REPO" <<'PY'
-import re, sys
+  git checkout FETCH_HEAD -- \
+    baristore/__init__.py \
+    baristore/app.py \
+    baristore/state.py \
+    baristore/page/core.js \
+    baristore/page/options.js \
+    baristore/page/index.html \
+    baristore/lang/
 
-before, upstream, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+  git checkout HEAD -- \
+    baristore/cellular.py \
+    baristore/page/cellular.js \
+    scripts/apply_cellular_hooks.py \
+    scripts/sync_cellular.sh \
+    tests/test_cellular.py \
+    .github/workflows/sync-cellular.yml
 
-def ver_key(v):
-    m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.?(\d+))?$", v.strip())
-    if not m:
-        return (0, 0, 0, (0, 0))
-    a, b, c, pre = m.groups()
-    return (int(a), int(b), int(c), (0, int(pre)) if pre else (1, 0))
+  python3 scripts/apply_cellular_hooks.py "$BEFORE_VER" "$UPSTREAM_VER" "$FORK_REPO"
 
-target = upstream or before
-if ver_key(target) <= ver_key(before):
-    m = re.match(r"(\d+)\.(\d+)\.(\d+)", before)
-    if m:
-        a, b, c = map(int, m.groups())
-        target = f"{a}.{b}.{c + 1}"
-
-path = "baristore/__init__.py"
-with open(path, encoding="utf-8") as f:
-    src = f.read()
-src = re.sub(r'^VERSION = "[^"]+"', f'VERSION = "{target}"', src, count=1, flags=re.M)
-if repo:
-    src = re.sub(r'^REPOSITORY = "[^"]+"', f'REPOSITORY = "{repo}"', src, count=1, flags=re.M)
-with open(path, "w", encoding="utf-8") as f:
-    f.write(src)
-print(f"Updated VERSION={target}" + (f", REPOSITORY={repo}" if repo else ""))
-PY
-
-  git add baristore/__init__.py
+  git add -A
   git commit -m "Sync upstream BariStore ${UPSTREAM_VER} (${UPSTREAM_SHORT}) with Cellular Refresh"
 fi
 
 echo "Running verification..."
 python3 -I tests/test_cellular.py
 python3 -I tests/test_lang.py Catalogs
+python3 -I tests/test_lang.py Website
 if python3 -c "import cryptography" 2>/dev/null; then
   for t in tests/test_*.py; do python3 -I "$t"; done
 else
